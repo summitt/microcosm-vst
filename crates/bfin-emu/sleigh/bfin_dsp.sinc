@@ -168,6 +168,12 @@ EXT0: is w3=1 & (w5_8=0 | w5_8=8) { OVF0 = ASAT0; sat_s32(ACC0, RES0, OVF0); }
 EXT0: is w3=1 & (w5_8=4 | w5_8=12) { OVF0 = ASAT0; sat_u32(ACC0, RES0, OVF0); }
 EXT0: is w3=1 & (w5_8=1 | w5_8=9) { OVF0 = ASAT0; x_2s32(ACC0, RES0, OVF0); }
 
+# icicle's SLEIGH matcher misreads the fields after `;` in a sequence group that *starts* with a
+# subtable (e.g. `(ACCR0 & EXT0; x13=1 & ...)` read x13 from the first word, so every MAC0 result
+# write and every MUL0 failed to decode or decoded as the accumulate-only form). The MAC0/MUL0
+# constructors therefore open the group with the plain field `op` and AND the first-word
+# subtables outside it.
+
 # ---- operands and display pieces ----
 M1A: xdl3 is x15=0 & xdl3 { export xdl3; }
 M1A: xdh3 is x15=1 & xdh3 { export xdh3; }
@@ -245,16 +251,16 @@ MAC1: "A1" OP1 M1A "*" M1B SEP1 is (w0_1!=3 & w2=0 & OP1 & ACCR1 & PROD1 & SAT1;
 }
 
 MAC0: is (w0_1!=3 | w2=1); x13=0 & x11_12=3 { OVF0 = 0; RES0 = 0; }
-MAC0: D0 "= A0" is (ACCR0 & EXT0; x13=1 & x11_12=3) & D0 {
+MAC0: D0 "= A0" is (op; x13=1 & x11_12=3) & ACCR0 & EXT0 & D0 {
   build ACCR0; ACN0 = ACC0; ASAT0 = 0; build EXT0;
 }
-MAC0: D0 "= (A0" OP0 M0A "*" M0B ")" is (ACCR0 & PROD0 & SAT0 & EXT0; x13=1 & x11_12!=3 & OP0 & M0A & M0B) & D0 {
+MAC0: D0 "= (A0" OP0 M0A "*" M0B ")" is (op; x13=1 & x11_12!=3 & OP0 & M0A & M0B) & ACCR0 & PROD0 & SAT0 & EXT0 & D0 {
   MA0 = M0A; MB0 = M0B;
   build ACCR0; build PROD0; build OP0; ACN0 = ACC0; build SAT0;
   A0 = ACC0; AV0 = ASAT0; AV0S = AV0S | ASAT0;
   build EXT0;
 }
-MAC0: "A0" OP0 M0A "*" M0B is (ACCR0 & PROD0 & SAT0; x13=0 & x11_12!=3 & OP0 & M0A & M0B) {
+MAC0: "A0" OP0 M0A "*" M0B is (op; x13=0 & x11_12!=3 & OP0 & M0A & M0B) & ACCR0 & PROD0 & SAT0 {
   MA0 = M0A; MB0 = M0B;
   build ACCR0; build PROD0; build OP0; ACN0 = ACC0; build SAT0;
   A0 = ACC0; AV0 = ASAT0; AV0S = AV0S | ASAT0;
@@ -311,7 +317,7 @@ MUL1: D1 "=" M1A "*" M1B MSEP1 is (w2=1 & PROD1 & EXT1; M1A & M1B) & D1 & MSEP1 
   MA1 = M1A; MB1 = M1B; build PROD1; ACC1 = PR1; ACN1 = PR1; ASAT1 = 0; build EXT1;
 }
 MUL0: is w2=1; x13=0 { PSAT0 = 0; OVF0 = 0; }
-MUL0: D0 "=" M0A "*" M0B is (PROD0 & EXT0; x13=1 & M0A & M0B) & D0 {
+MUL0: D0 "=" M0A "*" M0B is (op; x13=1 & M0A & M0B) & PROD0 & EXT0 & D0 {
   MA0 = M0A; MB0 = M0B; build PROD0; ACC0 = PR0; ACN0 = PR0; ASAT0 = 0; build EXT0;
 }
 

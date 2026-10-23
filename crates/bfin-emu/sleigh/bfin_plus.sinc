@@ -15,8 +15,6 @@ attach variables [ tdh ] [ R0.H R1.H R2.H R3.H R4.H R5.H R6.H R7.H ];
 
 IMM32: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *[const]:4 val; }
 ABS32: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:4 val; }
-ABS16: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:2 val; }
-ABS8:  val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:1 val; }
 REL32: dest is x0_15; il [ dest = inst_start + ((x0_15 << 16) | il); ] { export *:4 dest; }
 
 # ---- Jump32: C = bit 57 (w9), REL = bit 48 (w0) --------------------------------
@@ -33,36 +31,106 @@ INSN:"A1.X =" IMM32 is w6_15=0x368 & w0_5=34; IMM32; t0_15 { A1.X = IMM32:1; }
 INSN:"ASTAT =" IMM32 is w6_15=0x368 & w0_5=38; IMM32; t0_15 { local t:4 = IMM32; unpackastat(t); }
 
 # ---- LdStAbs: 0xD800; tail holds SZ, W, Z, REG ------------------------------------
-INSN:^tdr "= [" ABS32 "]" is op=0xd800; ABS32; tw=0 & tsz=0 & tz=0 & tdr { tdr = ABS32; }
-INSN:^tpr "= [" ABS32 "]" is op=0xd800; ABS32; tw=0 & tsz=0 & tz=1 & tpr { tpr = ABS32; }
-INSN:^tdr "= W[" ABS16 "] (Z)" is op=0xd800; ABS16; tw=0 & tsz=1 & tz=0 & tdr { tdr = zext(ABS16); }
-INSN:^tdr "= W[" ABS16 "] (X)" is op=0xd800; ABS16; tw=0 & tsz=1 & tz=1 & tdr { tdr = sext(ABS16); }
-INSN:^tdr "= B[" ABS8 "] (Z)" is op=0xd800; ABS8; tw=0 & tsz=2 & tz=0 & tdr { tdr = zext(ABS8); }
-INSN:^tdr "= B[" ABS8 "] (X)" is op=0xd800; ABS8; tw=0 & tsz=2 & tz=1 & tdr { tdr = sext(ABS8); }
-INSN:^tdl "= W[" ABS16 "]" is op=0xd800; ABS16; tw=0 & tsz=3 & tz=0 & tdl { tdl = ABS16; }
-INSN:^tdh "= W[" ABS16 "]" is op=0xd800; ABS16; tw=0 & tsz=3 & tz=1 & tdh { tdh = ABS16; }
-INSN:"[" ABS32 "] =" tdr is op=0xd800; ABS32; tw=1 & tsz=0 & tz=0 & tdr { ABS32 = tdr; }
-INSN:"[" ABS32 "] =" tpr is op=0xd800; ABS32; tw=1 & tsz=0 & tz=1 & tpr { ABS32 = tpr; }
-INSN:"W[" ABS16 "] =" tdr is op=0xd800; ABS16; tw=1 & tsz=1 & tz=0 & tdr { ABS16 = tdr:2; }
-INSN:"B[" ABS8 "] =" tdr is op=0xd800; ABS8; tw=1 & tsz=2 & tz=0 & tdr { ABS8 = tdr:1; }
-INSN:"W[" ABS16 "] =" tdh is op=0xd800; ABS16; tw=1 & tsz=3 & tz=1 & tdh { ABS16 = tdh; }
+# The address halves are matched inline (x0_15; il; tail) rather than through the ABS*
+# subtables: icicle's SLEIGH runtime does not advance the parent's token offset past a
+# subtable whose pattern is a `;` sequence, so `ABS32; tw...` read the tail fields from the
+# IMM[31:16] word (e.g. `[0x1FC0A000] = R0` at 0x11A0000A decoded as `W[..] = R0.H`).
+INSN:^tdr "= [" ad "]" is op=0xd800; x0_15; il; tw=0 & tsz=0 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { tdr = *:4 ad:4; }
+INSN:^tpr "= [" ad "]" is op=0xd800; x0_15; il; tw=0 & tsz=0 & tz=1 & tpr [ ad = (x0_15 << 16) | il; ] { tpr = *:4 ad:4; }
+INSN:^tdr "= W[" ad "] (Z)" is op=0xd800; x0_15; il; tw=0 & tsz=1 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { local v:2 = *:2 ad:4; tdr = zext(v); }
+INSN:^tdr "= W[" ad "] (X)" is op=0xd800; x0_15; il; tw=0 & tsz=1 & tz=1 & tdr [ ad = (x0_15 << 16) | il; ] { local v:2 = *:2 ad:4; tdr = sext(v); }
+INSN:^tdr "= B[" ad "] (Z)" is op=0xd800; x0_15; il; tw=0 & tsz=2 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { local v:1 = *:1 ad:4; tdr = zext(v); }
+INSN:^tdr "= B[" ad "] (X)" is op=0xd800; x0_15; il; tw=0 & tsz=2 & tz=1 & tdr [ ad = (x0_15 << 16) | il; ] { local v:1 = *:1 ad:4; tdr = sext(v); }
+INSN:^tdl "= W[" ad "]" is op=0xd800; x0_15; il; tw=0 & tsz=3 & tz=0 & tdl [ ad = (x0_15 << 16) | il; ] { tdl = *:2 ad:4; }
+INSN:^tdh "= W[" ad "]" is op=0xd800; x0_15; il; tw=0 & tsz=3 & tz=1 & tdh [ ad = (x0_15 << 16) | il; ] { tdh = *:2 ad:4; }
+INSN:"[" ad "] =" tdr is op=0xd800; x0_15; il; tw=1 & tsz=0 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { *:4 ad:4 = tdr; }
+INSN:"[" ad "] =" tpr is op=0xd800; x0_15; il; tw=1 & tsz=0 & tz=1 & tpr [ ad = (x0_15 << 16) | il; ] { *:4 ad:4 = tpr; }
+INSN:"W[" ad "] =" tdr is op=0xd800; x0_15; il; tw=1 & tsz=1 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { *:2 ad:4 = tdr:2; }
+INSN:"B[" ad "] =" tdr is op=0xd800; x0_15; il; tw=1 & tsz=2 & tz=0 & tdr [ ad = (x0_15 << 16) | il; ] { *:1 ad:4 = tdr:1; }
+INSN:"W[" ad "] =" tdh is op=0xd800; x0_15; il; tw=1 & tsz=3 & tz=1 & tdh [ ad = (x0_15 << 16) | il; ] { *:2 ad:4 = tdh; }
 
 # ---- LoopSetup additions (Rev 2.0) ------------------------------------------------
 # ROP=10: LSETUP (end) LC = uimm10; count = {SOFF[3:0], ext[15:10]}, 0 encodes -1.
 # LOP=01/10 with ROP=01/11: LSETUPZ / LSETUPLEZ (end) LC = Preg [>> 1]. Loop top is
-# the next instruction. The skip-if-zero entry check is not modelled.
+# the next instruction.
+# Zero-trip entry (PRM 8-132): "The Z suffix (LSETUPZ) means that the entire loop will be skipped
+# if the count starts at zero. The LEZ suffix (LSETUPLEZ) ... if the starting count is Less than or
+# Equal to Zero [signed]. When a LSETUPZ instruction with a loop count of zero commits the LSBit of
+# its associated LT register will be set ... The end of the loop will clear the bit." Modelled the
+# same way: a zero-trip setup sets LTn bit 0 and branches to the loop bottom; the loop-bottom root
+# constructor (bfin_loop.sinc) sees the bit, clears it and continues after the bottom without
+# executing it. LCn is left 0 (CONFIDENCE: low for the LEZ negative-count value of LCn, which no
+# observed code reads).
 MARKN0: is w4=0; LENDA [ lbot0 = 1; globalset(LENDA, lbot0); ] { }
 MARKN1: is w4=1; LENDA [ lbot1 = 1; globalset(LENDA, lbot1); ] { }
 LCNT: val is w0_3; x10_15 [ val = (w0_3 << 6) | x10_15; ] { export *[const]:4 val; }
 
 INSN:"LSETUP" "("^LEND^") LC0 =" LCNT is (w7_15=0x1c1 & w5_6=2 & w4=0; LEND) & LCNT & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = LCNT; }
 INSN:"LSETUP" "("^LEND^") LC1 =" LCNT is (w7_15=0x1c1 & w5_6=2 & w4=1; LEND) & LCNT & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = LCNT; }
-LZK: "LSETUPZ" is x10_11=1 { }
-LZK: "LSETUPLEZ" is x10_11=2 { }
-INSN:LZK "("^LEND^") LC0 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=0; x15=0 & LZK & LEND & xpr12) & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = xpr12; }
-INSN:LZK "("^LEND^") LC1 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=1; x15=0 & LZK & LEND & xpr12) & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = xpr12; }
-INSN:LZK "("^LEND^") LC0 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=0; x15=0 & LZK & LEND & xpr12) & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = xpr12 >> 1; }
-INSN:LZK "("^LEND^") LC1 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=1; x15=0 & LZK & LEND & xpr12) & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = xpr12 >> 1; }
+INSN:"LSETUPZ" "("^LEND^") LC0 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=0; x15=0 & x10_11=1 & LEND & xpr12) & MARKN0 {
+  LT0 = inst_start + 4; LB0 = LEND; local c:4 = xpr12; LC0 = c;
+  if (c == 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC0 = 0; LT0 = LT0 | 1;
+  goto LEND;
+}
+INSN:"LSETUPLEZ" "("^LEND^") LC0 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=0; x15=0 & x10_11=2 & LEND & xpr12) & MARKN0 {
+  LT0 = inst_start + 4; LB0 = LEND; local c:4 = xpr12; LC0 = c;
+  if (c s<= 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC0 = 0; LT0 = LT0 | 1;
+  goto LEND;
+}
+INSN:"LSETUPZ" "("^LEND^") LC0 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=0; x15=0 & x10_11=1 & LEND & xpr12) & MARKN0 {
+  LT0 = inst_start + 4; LB0 = LEND; local c:4 = xpr12 >> 1; LC0 = c;
+  if (c == 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC0 = 0; LT0 = LT0 | 1;
+  goto LEND;
+}
+INSN:"LSETUPLEZ" "("^LEND^") LC0 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=0; x15=0 & x10_11=2 & LEND & xpr12) & MARKN0 {
+  LT0 = inst_start + 4; LB0 = LEND; local c:4 = xpr12 s>> 1; LC0 = c;
+  if (c s<= 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC0 = 0; LT0 = LT0 | 1;
+  goto LEND;
+}
+INSN:"LSETUPZ" "("^LEND^") LC1 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=1; x15=0 & x10_11=1 & LEND & xpr12) & MARKN1 {
+  LT1 = inst_start + 4; LB1 = LEND; local c:4 = xpr12; LC1 = c;
+  if (c == 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC1 = 0; LT1 = LT1 | 1;
+  goto LEND;
+}
+INSN:"LSETUPLEZ" "("^LEND^") LC1 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=1; x15=0 & x10_11=2 & LEND & xpr12) & MARKN1 {
+  LT1 = inst_start + 4; LB1 = LEND; local c:4 = xpr12; LC1 = c;
+  if (c s<= 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC1 = 0; LT1 = LT1 | 1;
+  goto LEND;
+}
+INSN:"LSETUPZ" "("^LEND^") LC1 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=1; x15=0 & x10_11=1 & LEND & xpr12) & MARKN1 {
+  LT1 = inst_start + 4; LB1 = LEND; local c:4 = xpr12 >> 1; LC1 = c;
+  if (c == 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC1 = 0; LT1 = LT1 | 1;
+  goto LEND;
+}
+INSN:"LSETUPLEZ" "("^LEND^") LC1 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=1; x15=0 & x10_11=2 & LEND & xpr12) & MARKN1 {
+  LT1 = inst_start + 4; LB1 = LEND; local c:4 = xpr12 s>> 1; LC1 = c;
+  if (c s<= 0) goto <skip>;
+  goto inst_next;
+<skip>
+  LC1 = 0; LT1 = LT1 | 1;
+  goto LEND;
+}
 
 # ---- CC2Dreg OPC=10 (Rev 2.0): Dreg = !CC ------------------------------------------
 INSN:^dr0 "= !CC" is op>=0x0210 & op<=0x0217 & dr0 { dr0 = zext(CC == 0); }

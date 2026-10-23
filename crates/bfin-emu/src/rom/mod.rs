@@ -39,8 +39,8 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0402_17D0, "f_ge", float::f_ge),
     (0x0402_1788, "f_eq", float::f_eq),
     // conversions
-    (0x0402_18A0, "i2f", float::i2f),
-    (0x0402_1854, "u2f", float::u2f),
+    (0x0402_1854, "i2f", float::i2f),
+    (0x0402_18A0, "u2f", float::u2f),
     (0x0402_0FD8, "f2i", float::f2i),
     (0x0402_101C, "f2u", float::f2u),
     (0x0402_051C, "fr32_to_f", float::fr32_to_f),
@@ -49,6 +49,7 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0402_16D8, "i64_to_f", float::i64_to_f),
     (0x0402_1CC8, "f_to_f64", float::f_to_f64),
     (0x0401_CFB8, "sinf", float::sinf),
+    (0x0401_ADEC, "modff", float::modff),
     // integer division
     (0x0402_058C, "i_div", int::i_div),
     (0x0402_0610, "u_div", int::u_div),
@@ -56,6 +57,7 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0402_0A70, "divmod", int::divmod),
     (0x0402_0B84, "udivmod", int::udivmod),
     (0x0402_0B22, "divmod64", int::divmod64),
+    (0x0402_2340, "shl64", int::shl64),
     // memory and control
     (0x0402_01C4, "memcpy", mem::memcpy),
     (0x0402_2EA8, "memset", mem::memset),
@@ -66,6 +68,9 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0401_ED14, "vecvmlt_fr32", fract::vecvmlt),
     (0x0401_EB70, "vecsmlt_fr32", fract::vecsmlt),
     (0x0401_EC90, "vecvadd_fr32", fract::vecvadd),
+    (0x0401_8634, "gen_window", fract::gen_window),
+    // 9.31 accum
+    (0x0402_0E98, "accum_div", fract::accum_div),
 ];
 
 /// Hooks every routine in [`ROUTINES`].

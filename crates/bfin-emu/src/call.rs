@@ -25,8 +25,17 @@ pub type RomFn = fn(&mut Machine) -> Result<(), EmuError>;
 pub(crate) type RomTable = HashMap<u32, RomFn>;
 
 impl Machine {
+    /// Registers an HLE handler for `addr`. Any address can be hooked (boot ROM routines and
+    /// firmware functions alike, e.g. the FreeRTOS calls replaced by [`crate::boot`]): when
+    /// [`Machine::call`] or [`Machine::run_until`] reaches `addr`, the handler runs instead of the
+    /// code there and execution continues at RETS (unless the handler moved PC).
     pub fn hook_rom(&mut self, addr: u32, f: RomFn) {
         self.rom.insert(addr, f);
+    }
+
+    /// Alias of [`Machine::hook_rom`] for hooks outside the ROM.
+    pub fn hook(&mut self, addr: u32, f: RomFn) {
+        self.hook_rom(addr, f);
     }
 
     pub fn insn_count(&self) -> u64 {
@@ -117,20 +126,23 @@ impl Machine {
         self.set_reg(Reg::SP, sp);
         self.set_reg(Reg::RETS, RETURN_SENTINEL);
         self.set_pc(func);
-        let result = self.run_until_return(budget);
+        let result = self.run_until(RETURN_SENTINEL, budget);
         self.set_reg(Reg::SP, saved_sp);
         result.map(|()| self.reg(Reg::R(0)))
     }
 
-    fn run_until_return(&mut self, budget: u64) -> Result<(), EmuError> {
+    /// Runs from the current PC until it equals `stop`, with the same hook/ROM trapping as
+    /// [`Machine::call`]. At most `budget` instructions are executed.
+    pub fn run_until(&mut self, stop: u32, budget: u64) -> Result<(), EmuError> {
         let start = self.insn_count();
         loop {
             let pc = self.pc();
-            if pc == RETURN_SENTINEL {
+            if pc == stop {
                 return Ok(());
             }
-            if ROM.contains(&pc) {
-                let f = *self.rom.get(&pc).ok_or(EmuError::UnimplementedRom {
+            let hook = self.rom.get(&pc).copied();
+            if hook.is_some() || ROM.contains(&pc) {
+                let f = hook.ok_or(EmuError::UnimplementedRom {
                     pc: self.reg(Reg::RETS),
                     target: pc,
                 })?;

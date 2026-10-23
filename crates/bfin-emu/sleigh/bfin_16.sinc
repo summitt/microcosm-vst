@@ -74,7 +74,13 @@ AD: "SEQSTAT" is w9_11=7 & w3_5=1 { }
 # Push/pop register (group and register as one 6-bit field). The base constructors
 # match only the psr/ppr entries that name a register; the other holes are ILLEGAL in
 # objdump (push SP, pop R/P, group 4 registers 4/5, group 5) and must not decode.
-PS: psr is psr & w0_5!=14 & (w0_5<32 | w0_5=33 | w0_5=35 | w0_5=39 | w0_5>=48) { export psr; }
+PS: psr is psr & w0_5!=14 & (w0_5<32 | w0_5>=48) { export psr; }
+# A0.W, A1.W and RETS have their own constructors: as extra `|` terms in the constraint above,
+# icicle's SLEIGH compiler dropped them, so `[--SP] = RETS` (0x0167) and the A0.W/A1.W
+# pushes (0x0161/0x0163) did not decode.
+PS: "A0.W" is w0_5=33 { export A0.W; }
+PS: "A1.W" is w0_5=35 { export A1.W; }
+PS: "RETS" is w0_5=39 { export RETS; }
 PS: "A0.X" is w0_5=32 { local t:4 = sext(A0.X); export t; }
 PS: "A1.X" is w0_5=34 { local t:4 = sext(A1.X); export t; }
 PS: "ASTAT" is w0_5=38 { local t:4; packastat(t); export t; }

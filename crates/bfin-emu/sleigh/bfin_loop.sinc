@@ -4,6 +4,9 @@
 # Unit 1 (the inner loop) has priority: LC0 is serviced only once LC1 does not loop back
 # (PRM: "Loop Unit 0 is allowed to loop back only after LC1 is exhausted").
 
+# A loop bottom reached with LTn bit 0 set was entered by a zero-trip LSETUPZ/LSETUPLEZ (see
+# bfin_plus.sinc): the bit is cleared and the bottom instruction is skipped.
+
 # Every instruction is an INSN; the root adds the loop-back where LSETUP marked
 # a loop bottom.
 :^INSN is lbot0=0 & lbot1=0 & INSN { build INSN; }
@@ -11,20 +14,30 @@
 # bfin-emu: loop tops are read from LT0/LT1 at run time (no ltop context fields).
 
 :^INSN is lbot0=1 & lbot1=0 & INSN {
+  if ((LT0 & 1) != 0) goto <skip>;
   build INSN;
   if (LC0 == 0) goto inst_next;
   LC0 = LC0 - 1;
   if (LC0 == 0) goto inst_next;
   goto [LT0];
+<skip>
+  LT0 = LT0 & 0xfffffffe;
+  goto inst_next;
 }
 :^INSN is lbot0=0 & lbot1=1 & INSN {
+  if ((LT1 & 1) != 0) goto <skip>;
   build INSN;
   if (LC1 == 0) goto inst_next;
   LC1 = LC1 - 1;
   if (LC1 == 0) goto inst_next;
   goto [LT1];
+<skip>
+  LT1 = LT1 & 0xfffffffe;
+  goto inst_next;
 }
 :^INSN is lbot0=1 & lbot1=1 & INSN {
+  if ((LT1 & 1) != 0) goto <skip1>;
+  if ((LT0 & 1) != 0) goto <skip0>;
   build INSN;
   if (LC1 == 0) goto <outer>;
   LC1 = LC1 - 1;
@@ -35,4 +48,10 @@
   LC0 = LC0 - 1;
   if (LC0 == 0) goto inst_next;
   goto [LT0];
+<skip1>
+  LT1 = LT1 & 0xfffffffe;
+  goto inst_next;
+<skip0>
+  LT0 = LT0 & 0xfffffffe;
+  goto inst_next;
 }

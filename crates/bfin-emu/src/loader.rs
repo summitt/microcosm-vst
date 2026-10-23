@@ -59,22 +59,25 @@ pub(crate) fn load(mem: &mut Mmu, elf: &[u8]) -> anyhow::Result<u32> {
     }
 
     for (start, end) in merged_ranges(&segments) {
-        if !mem.map_memory_len(
-            start,
-            end - start,
-            Mapping {
-                perm: RWX,
-                value: 0,
-            },
-        ) {
-            bail!("failed to map {start:#x}..{end:#x}");
-        }
+        map_zeroed(mem, start, end - start)?;
     }
     for seg in &segments {
         mem.write_bytes(seg.vaddr, seg.data, perm::NONE)
             .map_err(|e| anyhow::anyhow!("writing segment at {:#x}: {e:?}", seg.vaddr))?;
     }
     Ok(header.e_entry(endian))
+}
+
+/// Maps `len` bytes at `start` as zero-filled RWX memory.
+pub(crate) fn map_zeroed(mem: &mut Mmu, start: u64, len: u64) -> anyhow::Result<()> {
+    let mapping = Mapping {
+        perm: RWX,
+        value: 0,
+    };
+    if !mem.map_memory_len(start, len, mapping) {
+        bail!("failed to map {start:#x}..{:#x}", start + len);
+    }
+    Ok(())
 }
 
 /// Union of the segments' `[vaddr, vaddr + memsz)` ranges, sorted.

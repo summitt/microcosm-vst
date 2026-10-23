@@ -159,14 +159,16 @@ fn rom_compare_preserves_r0() {
 #[test]
 fn rom_int_to_float() {
     let mut m = load();
-    assert_eq!(rc(&mut m, 0x040218a0, &[(-5i32) as u32]), f(-5.0));
+    // 0x04021854 is the signed conversion (powf exponent, f2i/MIN round trips; see float.rs)
+    assert_eq!(rc(&mut m, 0x04021854, &[(-5i32) as u32]), f(-5.0));
     assert_eq!(
-        rc(&mut m, 0x040218a0, &[16_777_217]),
+        rc(&mut m, 0x04021854, &[16_777_217]),
         f(16_777_216.0),
         "RNE"
     );
-    assert_eq!(rc(&mut m, 0x04021854, &[0xFFFF_FFFF]), f(4_294_967_296.0));
-    assert_eq!(rc(&mut m, 0x04021854, &[200]), f(200.0));
+    // 0x040218A0 is the unsigned partner
+    assert_eq!(rc(&mut m, 0x040218a0, &[0xFFFF_FFFF]), f(4_294_967_296.0));
+    assert_eq!(rc(&mut m, 0x040218a0, &[200]), f(200.0));
 }
 
 #[test]
@@ -301,6 +303,151 @@ fn rom_divmod_pairs() {
     let q = (m.reg(Reg::R(0)) as u64 | (m.reg(Reg::R(1)) as u64) << 32) as i64;
     let r = (m.reg(Reg::R(2)) as u64 | (m.reg(Reg::R(3)) as u64) << 32) as i64;
     assert_eq!((q, r), (n / 1000, n % 1000));
+}
+
+/// 64-bit shift left, R0:R1 (low:high) << R2. Boot reaches it from FUN_080c170e (voice mask set).
+#[test]
+fn rom_shl64() {
+    let mut m = load();
+    let mut shl = |lo: u32, hi: u32, n: u32| {
+        rc(&mut m, 0x0402_2340, &[lo, hi, n]);
+        (m.reg(Reg::R(0)), m.reg(Reg::R(1)))
+    };
+    assert_eq!(shl(1, 0, 0), (1, 0));
+    assert_eq!(shl(1, 0, 21), (1 << 21, 0));
+    assert_eq!(shl(1, 0, 32), (0, 1));
+    assert_eq!(shl(1, 0, 63), (0, 0x8000_0000));
+    assert_eq!(shl(0x8000_0001, 0, 1), (2, 1));
+    // CONFIDENCE: low (never observed): counts >= 64 give 0
+    assert_eq!(shl(1, 0, 64), (0, 0));
+}
+
+/// FUN_080c170e(obj) sets bit obj->id in the 64-bit mask at 0x118010A8 through the ROM shift.
+#[test]
+fn rom_shl64_from_firmware_sets_mask_bit() {
+    let mut m = load();
+    let obj = 0x0800_4000;
+    m.write_u32(obj + 4, 37);
+    m.write_u32(0x1180_10a8, 0);
+    m.write_u32(0x1180_10ac, 0);
+    m.call(0x080c_170e, &[obj, 0, 0, 0, 0], 1000).unwrap();
+    assert_eq!(
+        (m.read_u32(0x1180_10a8), m.read_u32(0x1180_10ac)),
+        (0, 1 << 5)
+    );
+}
+
+/// 9.31 accumulator divide, (R0:R1) / (R2:R3) with each operand as low word + sign-extended
+/// high byte; result in the same form.
+#[test]
+fn rom_accum_div() {
+    let mut m = load();
+    let mut div = |a: i64, b: i64| {
+        let lo = |v: i64| v as u32;
+        let hi = |v: i64| (v >> 32) as u32;
+        m.set_reg(Reg::R(3), hi(b)); // R3 is a register argument here, not the stack slot
+        rc(&mut m, 0x0402_0e98, &[lo(a), hi(a), lo(b)]);
+        let (r0, r1) = (m.reg(Reg::R(0)), m.reg(Reg::R(1)));
+        assert_eq!(
+            r1,
+            (r1 as u8 as i8) as i32 as u32,
+            "R1 is the sign-extended high byte"
+        );
+        ((r1 as u64) << 32 | r0 as u64) as i64
+    };
+    const ONE: i64 = 1 << 31;
+    assert_eq!(div(ONE, 15 * ONE), ONE / 15); // voice ramp: |diff| / 15.0 (0x11B00CD0)
+    assert_eq!(div(ONE / 2, ONE / 4), 2 * ONE);
+    assert_eq!(div(-ONE / 2, ONE / 4), -2 * ONE);
+    assert_eq!(div(-ONE, 3 * ONE), -(ONE / 3)); // CONFIDENCE: low (truncates toward zero)
+                                                // CONFIDENCE: low: overflow and division by zero saturate to the 40-bit range
+    const MAX: i64 = (1 << 39) - 1;
+    assert_eq!(div(ONE / 2, 1), MAX); // q / (1 - 1.0) in FUN_11a079a8
+    assert_eq!(div(-ONE / 2, 1), -MAX - 1);
+    assert_eq!(div(ONE, 0), MAX);
+    assert_eq!(div(-ONE, 0), -MAX - 1);
+}
+
+/// modff: R0 = x - trunc(x), *R1 = trunc(x) (Cody-Waite REDUCE in the firmware powf).
+#[test]
+fn rom_modff() {
+    let mut m = load();
+    let slot = 0x0800_4000;
+    let mut modf = |x: f32| {
+        m.write_u32(slot, 0xdead_beef);
+        let frac = f32::from_bits(rc(&mut m, 0x0401_adec, &[x.to_bits(), slot]));
+        (frac, f32::from_bits(m.read_u32(slot)))
+    };
+    assert_eq!(modf(85.76), (85.76 - 85.0, 85.0));
+    assert_eq!(modf(-2.5), (-0.5, -2.0));
+    assert_eq!(modf(3.0), (0.0, 3.0));
+    assert_eq!(modf(f32::INFINITY), (0.0, f32::INFINITY));
+}
+
+/// The firmware powf FUN_11a00ebc (Cody-Waite, reaches modff four times) against the host.
+#[test]
+fn rom_firmware_powf_matches_host() {
+    let mut m = load();
+    for (x, y) in [
+        (2.0f32, 0.5f32),
+        (10.0, 2.0),
+        (0.5, 3.3),
+        (5.36, 1.7),
+        (100.0, -0.25),
+    ] {
+        let got = f32::from_bits(
+            m.call(0x11a0_0ebc, &[x.to_bits(), y.to_bits()], 20_000)
+                .unwrap(),
+        );
+        let want = x.powf(y);
+        assert!(
+            (got - want).abs() <= want.abs() * 4.0 * f32::EPSILON,
+            "{x}^{y}: {got} vs {want}"
+        );
+    }
+}
+
+/// Window generator 0x04018634 (implemented as libdsp gen_kaiser_fr32; CONFIDENCE low for the
+/// family): fract32 output, symmetric, peak ~1 at the centre, ~0 at the edges, stride honoured.
+#[test]
+fn rom_gen_window() {
+    let mut m = load();
+    let w = 0x0800_4000;
+    let beta = 15.0f64.to_bits();
+    // R0 = w, R1:R2 = beta (low:high), [SP+12] = a, [SP+16] = n, as at 0x080BFCA4
+    m.call(
+        0x0401_8634,
+        &[w, beta as u32, (beta >> 32) as u32, 1, 800],
+        100,
+    )
+    .unwrap();
+    let v: Vec<i32> = (0..800).map(|i| m.read_u32(w + 4 * i) as i32).collect();
+    for i in 0..400 {
+        assert_eq!(v[i], v[799 - i], "symmetric at {i}");
+    }
+    for i in 0..399 {
+        assert!(v[i] <= v[i + 1], "rising half is monotonic at {i}");
+    }
+    assert!(v[399] > 0x7ff0_0000, "centre ~1.0: {:#x}", v[399]);
+    let i0_15 = 339_649.373_995_478_f64; // I0(15)
+    assert_eq!(
+        v[0],
+        (2_147_483_648.0 / i0_15).round() as i32,
+        "edge = 1 / I0(beta)"
+    );
+    // half height near |x| = 0.3 of the half-width (a smooth ~100-sample fade per side)
+    let half = v.iter().position(|&x| x >= 0x4000_0000).unwrap();
+    assert!((260..300).contains(&half), "half-height index {half}");
+    // stride a = 2 writes every other word
+    m.write_u32(w + 4, 0x1234_5678);
+    m.call(
+        0x0401_8634,
+        &[w, beta as u32, (beta >> 32) as u32, 2, 3],
+        100,
+    )
+    .unwrap();
+    assert_eq!(m.read_u32(w + 4), 0x1234_5678);
+    assert_eq!(m.read_u32(w + 8), 0x7fff_ffff);
 }
 
 // ---- transcendental ----------------------------------------------------------------------
@@ -477,14 +624,7 @@ fn rom_call_at_loop_bottom_continues_loop() {
 #[test]
 fn rom_open_routines_stay_unimplemented() {
     let mut m = load();
-    for target in [
-        0x0401_730c,
-        0x0401_acfc,
-        0x0401_8634,
-        0x0402_2680,
-        0x0402_0e98,
-        0x0401_75a4,
-    ] {
+    for target in [0x0401_730c, 0x0401_acfc, 0x0402_2680, 0x0401_75a4] {
         let e = m
             .call(target, &[0x0800_4000, 0x0800_4000, 16], 100)
             .unwrap_err();

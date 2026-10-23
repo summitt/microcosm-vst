@@ -36,6 +36,12 @@ impl Machine {
         })
     }
 
+    /// Maps `[start, start + len)` as zero-filled RAM (for memory the ELF does not declare, such
+    /// as the stack area above the loaded part of an L1 bank). Fails if any of it is mapped.
+    pub fn map_ram(&mut self, start: u32, len: u32) -> anyhow::Result<()> {
+        crate::loader::map_zeroed(&mut self.vm.get_mut().cpu.mem, start.into(), len.into())
+    }
+
     /// Disassembles the instruction at `addr`, returning its text and length in bytes.
     pub fn disasm(&self, addr: u32) -> anyhow::Result<(String, u32)> {
         let mut vm = self.vm.borrow_mut();

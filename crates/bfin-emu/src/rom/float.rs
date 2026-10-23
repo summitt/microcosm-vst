@@ -69,12 +69,22 @@ pub fn f_eq(m: &mut Machine) -> R {
     Ok(())
 }
 
-/// `(float)(int32)x`, RNE. Evidence: `i2f(cc_value) / 127.0` (0x080B7CFE).
+/// `(float)(int32)x`, RNE, at **0x04021854** (pass-1 label `u2f`, Task 3 had the pair swapped).
+/// Evidence that it is the *signed* conversion: the firmware powf (Cody-Waite) converts
+/// `16 * (exponent - 126) - p` with it (0x11A01100), which is negative for every base < 1 (an
+/// unsigned conversion makes `0.5^3.3` infinite); 0x8C045084..90 and 0x8C0451AC..B8 convert
+/// `MIN(f2i(x), n)` back to float (a signed round trip); `rand() % 100` with signed `i_mod`
+/// (0x080B8B34) and `byte + 1` (0x080B8484) are C `int`s, which a C compiler converts signed.
+/// CONFIDENCE: high.
 pub fn i2f(m: &mut Machine) -> R {
     ret(m, r(m, 0) as i32 as f32)
 }
 
-/// `(float)(uint32)x`, RNE. Evidence: `u2f(rand() % 100) / 100.0` (0x080B8B34).
+/// `(float)(uint32)x`, RNE, at **0x040218A0** (pass-1 label `i2f`): the partner of the signed
+/// conversion above. Evidence: its inputs are zero-extended bytes/halves (`R0 = R0.B (Z)`,
+/// 0x080C6286..; `W[P1] (Z)`, 0x080C8CC8) or unsigned counts guarded against zero before `- 1`
+/// (FUN_080b845a: `if (n != 0) conv(n - 1)`); no site feeds it a value that is negative as an
+/// int. CONFIDENCE: medium (signed and unsigned agree below 2^31, where every observed input is).
 pub fn u2f(m: &mut Machine) -> R {
     ret(m, r(m, 0) as f32)
 }
@@ -141,4 +151,24 @@ pub fn f_to_f64(m: &mut Machine) -> R {
 /// differ by an ulp).
 pub fn sinf(m: &mut Machine) -> R {
     ret(m, (fa(m) as f64).sin() as f32)
+}
+
+/// `modff(x, &ip)`: R0 = x, R1 = pointer; stores `truncf(x)` at `*R1` and returns `x - truncf(x)`.
+/// Evidence: the firmware powf FUN_11a00ebc is Cody-Waite's POWER; each of its four calls
+/// (0x11A0112C, 0x11A01184, 0x11A011D4, 0x11A01224) passes `16 * v` straight from `f_mul` in R0
+/// and a stack slot in R1, then reads the slot and multiplies it by 0.0625: `REDUCE(v) =
+/// AINT(16 v) / 16`, whose AINT is truncation. R0 is not read afterwards (C `modff` returns the
+/// fraction). CONFIDENCE: medium (high for finite inputs; inf/NaN follow C modff, low).
+pub fn modff(m: &mut Machine) -> R {
+    let x = fa(m);
+    let ip = x.trunc();
+    m.try_write_u32(r(m, 1), ip.to_bits())?;
+    ret(
+        m,
+        if x.is_infinite() {
+            0.0f32.copysign(x)
+        } else {
+            x - ip
+        },
+    )
 }

@@ -17,6 +17,10 @@ pub enum EmuError {
     UnmappedWrite { pc: u32, addr: u32 },
     #[error("undecodable instruction at {pc:#010x}")]
     Decode { pc: u32 },
+    /// The firmware reported a fatal condition through a hooked handler (failed assertion, fatal
+    /// error); `pc` is the handler's return address.
+    #[error("firmware error (called from {pc:#010x}): {msg}")]
+    Firmware { pc: u32, msg: String },
     /// Any other VM stop (unimplemented user op, halt, ...), with the raw exit.
     #[error("emulator stopped at {pc:#010x}: {exit:?}")]
     Exit { pc: u32, exit: VmExit },

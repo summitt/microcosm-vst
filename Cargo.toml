@@ -5,3 +5,8 @@ members = ["crates/bfin-emu"]
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-or-later"
+
+# The emulator core (icicle) is unusably slow unoptimised: booting the firmware (~32 M
+# instructions) takes ~50 s in a plain debug build. Optimise dependencies in dev/test builds.
+[profile.dev.package."*"]
+opt-level = 2

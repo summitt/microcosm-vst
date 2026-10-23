@@ -4,6 +4,7 @@
 //! spec in `sleigh/` (compiled at run time by icicle's SLEIGH compiler).
 
 mod arch;
+pub mod boot;
 mod call;
 mod error;
 mod loader;

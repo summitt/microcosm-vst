@@ -150,3 +150,31 @@ fn try_access_reports_unmapped() {
     ));
     assert_eq!(m.try_read_u32(0x0800_4000).unwrap(), 0);
 }
+
+/// Hooks work at any address, not only in the ROM: a firmware CALL to a hooked function runs
+/// the handler and returns to RETS. FUN_080e1fe8 is `main() { FUN_080e20ae(); return 0; }` and
+/// FUN_080e20ae never returns (it starts the scheduler and spins).
+#[test]
+fn hook_replaces_firmware_function() {
+    let mut m = load();
+    m.hook(0x080e_20ae, |m| {
+        m.set_reg(Reg::R(7), 0x5151);
+        Ok(())
+    });
+    assert_eq!(m.call(0x080e_1fe8, &[], 100).unwrap(), 0);
+    assert_eq!(m.reg(Reg::R(7)), 0x5151);
+}
+
+/// `run_until` stops at an address, with the same budget accounting as `call`.
+#[test]
+fn run_until_stops_at_address() {
+    let mut m = load();
+    m.set_reg(Reg::SP, 0x0800_5000);
+    m.set_pc(0x080e_1fe8);
+    m.run_until(0x080e_1fec, 100).unwrap(); // after LINK
+    assert_eq!(m.pc(), 0x080e_1fec);
+    assert!(matches!(
+        m.run_until(0x1234_5678, 50),
+        Err(EmuError::Budget { executed: 50, .. })
+    ));
+}

@@ -74,3 +74,14 @@ pub fn divmod64(m: &mut Machine) -> R {
     m.set_reg(Reg::R(3), (rem as u64 >> 32) as u32);
     Ok(())
 }
+
+/// 64-bit shift left: R0:R1 (low:high) << R2, result in R0:R1. Evidence: every call is
+/// `(1, 0, obj->id)` and the result is ORed into (FUN_080c170e, 0x080C172C) or cleared with
+/// `R0 =~ R0; R1 =~ R1` from (FUN_080c1a2a, 0x080C1BDA) the two-word mask at 0x118010A8, and
+/// likewise 0x118010B8 (FUN_080c17ae): a per-object bit. CONFIDENCE: medium; counts >= 64
+/// (never observed) give 0: low.
+pub fn shl64(m: &mut Machine) -> R {
+    let v = r(m, 0) as u64 | (r(m, 1) as u64) << 32;
+    set_r01(m, v.checked_shl(r(m, 2)).unwrap_or(0));
+    Ok(())
+}

@@ -245,6 +245,26 @@ DSP: xdr6 "=" xdr3 "+" xdr0 "," xdr9 "=" xdr3b "-" xdr0b AMOD1 is (w12_15=0xc & 
   xdr6 = r1; xdr9 = r0;
 }
 
+# ---- aopcde 25 (Blackfin+ rev 2.0): 32-bit add/subtract with carry (AddSubAC0) -------
+# PRM 8-10: "Dreg = Dreg + Dreg + ac0 SAT" (AOP=00) and "Dreg = Dreg - Dreg + ac0 - 1 SAT"
+# (AOP=01); X=0, HL=0. Flags AZ, AN, AC0, V, VS. The subtract is a + ~b + AC0, so AC0 is the
+# carry out of that sum (no borrow), as for the plain 32-bit subtract (AC0 = b <= a).
+macro addc32f(a, b, s, r) {
+  local full:8 = zext(a) + zext(b) + zext(AC0);
+  local wide:8 = sext(a) + sext(b) + zext(AC0);
+  r = full:4;
+  local ov:1 = wide != sext(r);
+  local sv:1 = ov & (s != 0:1);
+  r = r * zext(sv == 0) + (0x7fffffff + zext(wide s< 0)) * zext(sv);
+  setnz(r); setv(ov); setac0((full >> 32) != 0);
+}
+DSP: xdr9 "=" xdr3 "+" xdr0 "+ AC0" AMOD1 is (w12_15=0xc & w9_10=2 & w5=0 & w0_4=25; x12=0 & x13 & x14_15=0 & xdr9 & xdr3 & xdr0 & AMOD1) {
+  local r:4; addc32f(xdr3, xdr0, x13, r); xdr9 = r;
+}
+DSP: xdr9 "=" xdr3 "-" xdr0 "+ AC0 - 1" AMOD1 is (w12_15=0xc & w9_10=2 & w5=0 & w0_4=25; x12=0 & x13 & x14_15=1 & xdr9 & xdr3 & xdr0 & AMOD1) {
+  local nb:4 = ~xdr0; local r:4; addc32f(xdr3, nb, x13, r); xdr9 = r;
+}
+
 # ---- aopcde 5: add/subtract with rounding to 12 or 20 bits ------------------------
 
 macro rnd12(a, b0, sub, d) {
