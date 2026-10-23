@@ -503,3 +503,79 @@ fn user_presets_forward_compatible_slots() {
     assert_eq!((s.effect_preset, s.controls.mix), (PresetId(7), 0.9));
     assert_eq!(s.controls.filter, ControlState::default().filter);
 }
+
+/// State recall / re-activation (`initialize`) of the session state saved with the plugin.
+fn recall(s: &PresetSession, knobs: &ControlState, store: &std::sync::Mutex<UserPresets>) -> PresetSession {
+    // Round-trip through nih-plug's persisted-field serialisation, as a save/restore does.
+    let params = MicrocosmParams::default();
+    params.preset_session.store(s.state());
+    let fields = params.serialize_fields();
+    let restored = MicrocosmParams::default();
+    restored.deserialize_fields(&fields);
+    let mut fresh = PresetSession::new(PresetId::DEFAULT);
+    fresh.restore(restored.preset_session.load(), knobs, &store.lock().unwrap());
+    fresh
+}
+
+#[test]
+fn knob_override_on_user_preset_survives_state_recall() {
+    let mut store = UserPresets::default();
+    store.slots[0] = Some(preset(10, 0.2));
+    let store = std::sync::Mutex::new(store);
+    let mut s = PresetSession::new(PresetId(3));
+    assert_eq!(s.step(&knobs(44, 0.5), NONE, &store).mix, 0.2);
+    assert_eq!(s.step(&knobs(44, 0.6), NONE, &store).mix, 0.6);
+    let mask = s.overridden_mask();
+    assert_eq!(mask & MIX_BIT, 0);
+
+    let mut r = recall(&s, &knobs(44, 0.6), &store);
+    let c = r.step(&knobs(44, 0.6), NONE, &store);
+    assert_eq!((c.mix, c.preset), (0.6, PresetId(10)));
+    assert_eq!(r.overridden_mask(), mask);
+    // Untouched fields still hold the saved preset until their knob moves.
+    let mut k = knobs(44, 0.6);
+    k.filter = 0.4;
+    assert_eq!(r.step(&knobs(44, 0.6), NONE, &store).filter, 1.0);
+    assert_eq!(r.step(&k, NONE, &store).filter, 0.4);
+
+    // Re-activation with the same state (initialize without set_state) changes nothing.
+    let mut again = recall(&r, &k, &store);
+    assert_eq!(again.step(&k, NONE, &store), r.step(&k, NONE, &store));
+}
+
+#[test]
+fn recall_on_empty_user_slot_restores_previous_effect() {
+    let store = std::sync::Mutex::new(UserPresets::default());
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(7, 0.5), NONE, &store);
+    assert_eq!(s.step(&knobs(46, 0.5), NONE, &store).preset, PresetId(7));
+    let mut r = recall(&s, &knobs(46, 0.5), &store);
+    assert_eq!(r.step(&knobs(46, 0.5), NONE, &store).preset, PresetId(7));
+}
+
+#[test]
+fn recall_with_changed_preset_param_reloads() {
+    let mut store = UserPresets::default();
+    store.slots[0] = Some(preset(10, 0.2));
+    store.slots[1] = Some(preset(11, 0.3));
+    let store = std::sync::Mutex::new(store);
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(44, 0.5), NONE, &store);
+    s.step(&knobs(44, 0.6), NONE, &store);
+    // The recalled preset param is another slot: that slot loads afresh.
+    let mut r = recall(&s, &knobs(45, 0.6), &store);
+    let c = r.step(&knobs(45, 0.6), NONE, &store);
+    assert_eq!((c.mix, c.preset), (0.3, PresetId(11)));
+    // No saved session at all (older state): the selected slot loads afresh.
+    let params = MicrocosmParams::default();
+    let mut f = PresetSession::new(PresetId::DEFAULT);
+    f.restore(params.preset_session.load(), &knobs(44, 0.6), &store.lock().unwrap());
+    assert_eq!(f.step(&knobs(44, 0.6), NONE, &store).mix, 0.2);
+}
+
+#[test]
+fn session_state_cell_is_lock_free() {
+    assert!(nih_plug::prelude::Params::serialize_fields(&MicrocosmParams::default())
+        .contains_key("preset-session"));
+    assert!(mc_plugin::user_presets::session_state_is_lock_free());
+}

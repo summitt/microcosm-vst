@@ -14,8 +14,13 @@
 //!   fields only) and `preset` set to the active factory effect (always < 44).
 //! - `ops.copy` snapshots `{active effect, resolved controls}` into the clipboard; `ops.save`
 //!   writes it into the selected USER slot (retried until the lock is free) and loads it.
+//! - [`SessionState`] (applied preset, follow-knob mask, active effect) is published every
+//!   buffer into a persisted, lock-free cell and restored by `initialize` (which nih-plug runs
+//!   after every state recall and re-activation), so knob overrides on a loaded user preset
+//!   survive instead of the slot being reloaded.
 
 use mc_dsp::{ControlState, PresetId, FACTORY_COUNT, USER_SLOTS};
+use crossbeam_utils::atomic::AtomicCell;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -203,6 +208,16 @@ impl ControlResolver {
         self.free = 0;
     }
 
+    /// Bits of the knob fields that follow their knob (same bit order as `overridden_mask`).
+    pub fn free_mask(&self) -> u32 {
+        self.free & ((1 << KNOB_BITS) - 1)
+    }
+
+    /// Restores which knob fields follow their knob after a `load`.
+    pub fn set_free_mask(&mut self, free: u32) {
+        self.free = free & ((1 << KNOB_BITS) - 1);
+    }
+
     /// Bit per field still on its saved value; bit order = `ControlState` field order of
     /// activity, shape, filter, mix, repeats, space, loop_level, subdivision, mod_rate,
     /// resonance, fx_volume, mod_depth, loop_fade, looper_speed, reverb_mode.
@@ -265,6 +280,38 @@ fn try_lock(presets: &Mutex<UserPresets>) -> Option<MutexGuard<'_, UserPresets>>
     }
 }
 
+/// The part of [`PresetSession`] saved with the plugin state. Exactly 8 bytes, 8-aligned, so
+/// `AtomicCell<SessionState>` is a plain lock-free 64-bit atomic the audio thread can store to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[repr(C, align(8))]
+pub struct SessionState {
+    /// Preset-param value whose load was applied; `None` = nothing applied yet.
+    pub applied: Option<PresetId>,
+    /// Factory effect the engine runs.
+    pub active_effect: PresetId,
+    /// `ControlResolver::free_mask` of the loaded user preset.
+    pub free: u32,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            applied: None,
+            active_effect: PresetId::DEFAULT,
+            free: 0,
+        }
+    }
+}
+
+/// Persisted cell the audio thread publishes [`SessionState`] into.
+pub type SessionCell = AtomicCell<SessionState>;
+
+/// `AtomicCell<SessionState>` never falls back to crossbeam's internal lock.
+pub fn session_state_is_lock_free() -> bool {
+    SessionCell::is_lock_free()
+}
+
 /// Audio-thread user-preset state: which preset is loaded, the resolver, the clipboard and
 /// a save waiting for the lock. Real-time safe: only `Mutex::try_lock`, retried next buffer.
 #[derive(Clone, Copy, Debug)]
@@ -289,7 +336,49 @@ impl PresetSession {
         }
     }
 
-    /// After (re)initialisation, e.g. a state recall: load the selected preset afresh.
+    /// The persistable part of the session.
+    pub fn state(&self) -> SessionState {
+        SessionState {
+            applied: self.applied,
+            active_effect: self.active_effect,
+            free: self.resolver.free_mask(),
+        }
+    }
+
+    /// After (re)initialisation (state recall or re-activation): continue from `state`. If
+    /// the preset param (`knobs.preset`) is still the preset `state` applied, the loaded
+    /// user preset is restored with its knob overrides and no reload happens; otherwise the
+    /// selected preset loads afresh on the next `step`. Not real-time (takes the store).
+    pub fn restore(&mut self, state: SessionState, knobs: &ControlState, presets: &UserPresets) {
+        self.save_pending = false;
+        if state.active_effect.0 < FACTORY_COUNT {
+            self.active_effect = state.active_effect;
+        }
+        let selected = knobs.preset;
+        if state.applied != Some(selected) {
+            self.applied = None;
+            return;
+        }
+        self.applied = Some(selected);
+        if !selected.is_user() {
+            self.resolver.clear();
+            self.active_effect = selected;
+            return;
+        }
+        match presets.saved_controls(selected) {
+            Some(saved) => {
+                // Fields not yet overridden still equal their knobs, so capturing the
+                // recalled knobs reproduces the resolver exactly.
+                self.resolver.load(&saved, knobs);
+                self.resolver.set_free_mask(state.free);
+                self.active_effect = saved.preset;
+            }
+            // Empty slot: keep the recalled previous effect.
+            None => self.resolver.clear(),
+        }
+    }
+
+    /// Forget the applied preset so the selected one loads afresh on the next `step`.
     pub fn force_reload(&mut self) {
         self.applied = None;
         self.save_pending = false;

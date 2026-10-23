@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use transport::HostTransport;
-use user_presets::{PresetOps, PresetSession};
+use user_presets::{PresetOps, PresetSession, SessionState};
 
 pub struct Microcosm {
     params: Arc<MicrocosmParams>,
@@ -29,6 +29,8 @@ pub struct Microcosm {
     edges: TriggerEdges,
     /// User-preset loads, control resolution (`ControlResolver`) and copy/save.
     presets: PresetSession,
+    /// Last `presets.state()` written to the persisted `preset_session` cell.
+    published: SessionState,
     /// Mono-input layout: channel 0 is copied into channel 1 before processing.
     mono_input: bool,
     max_block: usize,
@@ -45,6 +47,7 @@ impl Default for Microcosm {
             adapter: None,
             edges: TriggerEdges::default(),
             presets,
+            published: SessionState::default(),
             mono_input: false,
             max_block: 0,
             host_rate: 48_000.0,
@@ -74,6 +77,12 @@ impl Microcosm {
         self.shared
             .copy_pending
             .store(self.presets.copy_pending(), Ordering::Relaxed);
+        // Lock-free 64-bit store; read by the host's state save.
+        let state = self.presets.state();
+        if state != self.published {
+            self.published = state;
+            self.params.preset_session.store(state);
+        }
         (controls, actions)
     }
 }
@@ -127,10 +136,21 @@ impl Plugin for Microcosm {
         );
         context.set_latency_samples(adapter.latency_host_samples());
         self.adapter = Some(adapter);
-        // Also runs after a state recall: a trigger saved high must not fire, and the
-        // selected user preset is loaded from the recalled presets.
+        // nih-plug also runs this after every state recall and re-activation: a trigger saved
+        // high must not fire, and the loaded user preset continues with its knob overrides
+        // (it reloads only if the preset param differs from the one the session applied).
         self.edges.seed_from(&self.params);
-        self.presets.force_reload();
+        let knobs = self.params.controls();
+        let store = self
+            .params
+            .user_presets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.presets
+            .restore(self.params.preset_session.load(), &knobs, &store);
+        drop(store);
+        self.published = self.presets.state();
+        self.params.preset_session.store(self.published);
         true
     }
 

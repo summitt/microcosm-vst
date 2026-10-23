@@ -1,7 +1,7 @@
 //! Host-visible parameters mirroring the pedal's MIDI CC list. IDs are permanent.
 
 use crate::editor;
-use crate::user_presets::{PresetOps, UserPresets};
+use crate::user_presets::{PresetOps, SessionCell, UserPresets};
 use mc_dsp::{
     looper_speed_ratio, Actions, ControlState, FadeShape, HoldStyle, LoopOrder, PresetId,
     ReverbMode, Subdivision, PRESET_COUNT,
@@ -147,6 +147,9 @@ pub struct MicrocosmParams {
     pub editor_state: Arc<EguiState>,
     #[persist = "user-presets"]
     pub user_presets: Arc<Mutex<UserPresets>>,
+    /// Loaded user preset, its knob overrides and the active effect (audio thread writes).
+    #[persist = "preset-session"]
+    pub preset_session: Arc<SessionCell>,
 }
 
 impl Default for MicrocosmParams {
@@ -233,6 +236,7 @@ impl Default for MicrocosmParams {
             output_trim: trim("Output Trim"),
             editor_state: editor::default_state(),
             user_presets: Arc::new(Mutex::new(UserPresets::default())),
+            preset_session: Arc::new(SessionCell::default()),
         }
     }
 }
