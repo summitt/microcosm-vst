@@ -478,7 +478,7 @@ fn fixture_is_cached() {
 #[test]
 fn capture_sees_band_filter_calls() {
     const BAND_FILTER: u32 = 0x11A0_6D34;
-    let mut m = fixture("mosaic-a", 20, &Knobs(vec![]), 32);
+    let mut m = mc_diff::mosaic_a();
     let mut seed = 7;
     let records = capture_calls(
         &mut m,
@@ -507,7 +507,7 @@ fn capture_sees_band_filter_calls() {
 
 #[test]
 fn capture_stops_at_max_calls() {
-    let mut m = fixture("mosaic-a", 20, &Knobs(vec![]), 32);
+    let mut m = mc_diff::mosaic_a();
     let mut seed = 8;
     let records = capture_calls(
         &mut m,

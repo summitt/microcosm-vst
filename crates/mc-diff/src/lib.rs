@@ -4,6 +4,7 @@
 //!   up;
 //! - [`capture_calls`] records real calls of a firmware function during audio blocks: its
 //!   arguments and the memory it reads and writes, before and after the call;
+//! - [`capture_section`] does the same for a stretch of inline code between two addresses;
 //! - [`assert_words_eq`], [`read_i32s`] and [`region`] compare and decode what was captured;
 //! - [`decode`] holds the shared decoders from captured bytes to mc-dsp structs.
 
@@ -96,6 +97,13 @@ pub fn fixture(name: &str, program: u8, knobs: &Knobs, warmup_blocks: usize) -> 
     save_fixture(&mut m, &dir, &params)
         .unwrap_or_else(|e| panic!("saving fixture {name:?}: {e:#}"));
     m
+}
+
+/// The shared port-test fixture `mosaic-a` (Plan 3): MOSAIC A (program 20), Mix fully dry
+/// (CC 9 = 0), 32 warm-up blocks. Every test that names `mosaic-a` builds it through here so
+/// the cached snapshot's parameters always agree.
+pub fn mosaic_a() -> Machine {
+    fixture("mosaic-a", 20, &Knobs(vec![(9, 0)]), 32)
 }
 
 fn build_lock(name: &str) -> Arc<Mutex<()>> {
@@ -250,6 +258,66 @@ pub fn capture_calls(
                 let after = dump(m, &rs)?;
                 records.push(CallRecord {
                     args,
+                    before,
+                    after,
+                });
+            }
+        }
+        audio::finish_block(m, block)?;
+    }
+    Ok(records)
+}
+
+/// One pass through an inline code section (see [`capture_section`]): the block it ran in and
+/// the requested memory regions as `(address, bytes)` when execution reached the section's start
+/// and when it then reached its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionRecord {
+    pub block: usize,
+    pub before: Vec<(u32, Vec<u8>)>,
+    pub after: Vec<(u32, Vec<u8>)>,
+}
+
+/// [`capture_calls`] for code that is not a function of its own, such as a stage written inline
+/// in the main process: runs `blocks` audio blocks (input from `input`) and, each time execution
+/// inside the audio callback reaches `start`, dumps the regions `regions(m)` names (evaluated
+/// there, so they may depend on machine state such as a ring index), runs on to `end` and dumps
+/// the same regions again. `end` must be reached from `start` before the callback returns
+/// (an error otherwise). Up to `max_records` passes are recorded (the block in progress is then
+/// finished and capture stops).
+pub fn capture_section(
+    m: &mut Machine,
+    start: u32,
+    end: u32,
+    regions: impl Fn(&Machine) -> Vec<(u32, u32)>,
+    blocks: usize,
+    mut input: impl FnMut() -> [[i32; 2]; 16],
+    max_records: usize,
+) -> anyhow::Result<Vec<SectionRecord>> {
+    ensure!(start != end, "section start and end are both {start:#010x}");
+    let mut records = Vec::new();
+    for b in 0..blocks {
+        if records.len() >= max_records {
+            break;
+        }
+        let block = audio::begin_block(m, &input())?;
+        if block.at_callback() {
+            while records.len() < max_records {
+                if m.run_until_any(&[start, CALLBACK_RETURN], BLOCK_BUDGET)? == CALLBACK_RETURN {
+                    break;
+                }
+                let rs = regions(m);
+                let before = dump(m, &rs)?;
+                let stop = m
+                    .run_until_any(&[end, CALLBACK_RETURN], BLOCK_BUDGET)
+                    .with_context(|| format!("block {b}: running {start:#010x} to {end:#010x}"))?;
+                ensure!(
+                    stop == end,
+                    "block {b}: the callback returned between {start:#010x} and {end:#010x}"
+                );
+                let after = dump(m, &rs)?;
+                records.push(SectionRecord {
+                    block: b,
                     before,
                     after,
                 });

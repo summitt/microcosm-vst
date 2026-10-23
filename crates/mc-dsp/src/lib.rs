@@ -1,6 +1,7 @@
 //! Engine contract for the Microcosm plugin: presets, controls and the `Engine` trait.
 //! Pure library; no firmware code or data.
 
+pub mod chain;
 pub mod controls;
 pub mod engine;
 pub mod fixed;
