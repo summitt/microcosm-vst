@@ -144,28 +144,48 @@ card are absent.
 ## Peripheral reads (`boot_mmr`)
 
 The list was found by booting with unknown MMR reads treated as errors and recording the PC of
-each one. All values are 0 except IPEND. Writes are recorded and read back (`DefaultMmr`).
+each one. All values are 0 except IPEND. `DefaultMmr` records every write, but only a register
+listed here reads back what the firmware wrote (narrow writes merge into the 32-bit value); a write
+to any other address does not make it readable, so an unknown read always stops with
+`UnmappedRead`. Write-1-to-clear status registers (W1C below) clear the bits written as 1.
+Until the final review fix, every written address read back its last write: the 13 registers the
+firmware writes before reading (EVT3, EVT15, 0x20004000, TWI_MSTRCTL / MSTRSTAT, the 0x2004E000
+pair, SPI CTL / RXCTL / TXCTL, 0x2005F004 / 0x2005F010, 0x20074000, the two DMA STATs) were
+found with a probe handler and are now listed explicitly. The two W1C registers that differ
+(TWI_MSTRSTAT read 0x3E, DMA STAT read 7, i.e. "all flags set") now read 0; renders before and
+after the change are byte-identical (final-fix-report.md).
 
 | Register (inferred) | Address | Value | Read by / evidence |
 |---|---|---|---|
 | DMEM_CONTROL | 0x1FC00004 | 0 | FUN_11a00684, CPLB setup (core MMR layout) |
 | IMEM_CONTROL | 0x1FC01004 | 0 | same |
+| EVT3 / EVT15 | 0x1FC0200C / 0x1FC0203C | 0 | written by the startup; EVT15 read by `enter_ivg15`, EVT3 by the vector-install helper FUN_080efe6a (returns the old vector) |
 | IPEND | 0x1FC02108 | 0x8000 | critical-section helpers FUN_080edfc0 / FUN_080ee004 test `IPEND & ~0x8010` for "task level"; the runtime runs at IVG15 |
 | (L1 parity control?) | 0x20000060 | 0 | FUN_11a014b8: bit 16 clear means scrub L1 |
 | CGU0_STAT | 0x20002008 | 0 | FUN_080f79f4: bit 0 clear means PLL off, so every clock equals CLKIN (25 MHz). The CGU0 base 0x20002000 is the descriptor at 0x119029D4; CTL MSEL is 0x7F00, DIV holds CSEL/SYSSEL/S0SEL/S1SEL/DSEL/OSEL |
+| (control, name unknown) | 0x20004000 | 0 | FUN_080f91aa sets / clears bit 0 |
 | SEC0_GCTL / SEC0_GSTAT | 0x20004400 / 0x20004404 | 0 | FUN_080f8c5a / FUN_080f8b58 |
 | SEC0_SCTL[n], n = 1, 26, 32-35, 41-43, 48, 60, 62 | 0x20004800 + 8n | 0 | FUN_080f8d2c (core target, bits 24-27) and FUN_080f8f20 (enable, bit 0) when interrupts are installed (n < 0x6B) |
 | PORTA_DATA | 0x2004000C | 0 | FUN_080ee9ce, called from the IO code at 0x11A0AF24: all inputs read low |
 | PORTA/B/C_INEN | 0x20040024 / 0x200400A4 / 0x20040124 | 0 | FUN_080eed74 (ports at stride 0x80) |
 | TWI_CTL / TWI_FIFOCTL | 0x2004A004 / 0x2004A028 | 0 | TWI reset FUN_080ebfb2 / FUN_080ebf60 (16-bit registers: IMSK +0x24, MSTRSTAT +0x18 = 0x3E W1C, ISTAT +0x20 = 0xFF W1C) |
+| TWI_MSTRCTL | 0x2004A014 | 0 | read-modify-written by FUN_080ebd3c |
+| TWI_MSTRSTAT (W1C) | 0x2004A018 | 0 | FUN_080ec19a; no transfer runs, so no error / busy flags |
 | TWI_FIFOSTAT | 0x2004A02C | 0 (TX FIFO empty) | polled 70 times by the I2C byte loop at 0x080EBDDE |
+| (name unknown) +0x0 / +0x4 / +0x20 | 0x2004E000 and 0x2004E080 | 0 | FUN_080eb252 / FUN_080eb090 |
+| SPI_CTL / RXCTL / TXCTL | 0x20056004 / 0x20056008 / 0x2005600C | 0 | FUN_080e997c / FUN_080e94a6 / FUN_080e991c |
 | SPI_STAT | 0x20056040 | 0 | adi_spi transfer start FUN_080ea488 (register block at 0x20056004) |
-| status of the peripheral at 0x20074000 | 0x2007400C | 0 | FUN_080e8014 (CTL = 0x2029, +8 = 0x2FFFF; +0xC written back to clear it); name unknown |
+| (name unknown) | 0x2005F004 / 0x2005F010 | 0 | FUN_080ed34e |
+| CTL of the peripheral at 0x20074000 | 0x20074000 | 0 | FUN_080e7f74 |
+| status of the peripheral at 0x20074000 (W1C) | 0x2007400C | 0 | FUN_080e8014 (CTL = 0x2029, +8 = 0x2FFFF; +0xC written back to clear it); name unknown |
+| DMA channel STAT (W1C bits 0-2, RUN bits 8-10) | 0x2007E030 / 0x2007F030 | 0 (idle) | SPORT driver FUN_080f522e before queueing a buffer |
 
 Confidence:
 - **medium**: SEC0, the GPIO ports, TWI, CGU0 and the core MMRs. Each access pattern matches the
   ADI register layout.
-- **low**: the L1 parity register, the 0x20074000 block, and the choice of 0 as the "reset"
+- **medium**: SPI CTL / RXCTL / TXCTL and the DMA STAT registers (ADI layouts).
+- **low**: the L1 parity register, the 0x20004000, 0x2004E000, 0x2005F000 and 0x20074000
+  blocks, and the choice of 0 as the "reset"
   value everywhere.
 
 The BF70x HRM is not available locally, so register names come from usage. The real CGU setting

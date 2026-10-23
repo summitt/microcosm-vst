@@ -22,35 +22,70 @@ pub trait MmrHandler: Any {
     fn write(&mut self, addr: u32, size: u8, v: u32) -> bool;
 }
 
-/// Records every write and answers reads from values set with [`DefaultMmr::set`] or
-/// written earlier. Registers are keyed by the exact access address; a narrower access at that
-/// address sees the low bytes. Reads of any other address return `None`.
+/// Records every write and answers reads only for registers registered with
+/// [`DefaultMmr::set`] or [`DefaultMmr::set_w1c`]; a read of any other address returns `None`
+/// (-> `UnmappedRead`), whether or not the firmware wrote it.
+///
+/// A register is a 32-bit value keyed by its registered address. An access at that address, or
+/// inside the aligned word containing it (e.g. the high half of a 16-bit register), sees or
+/// updates the bytes it covers: a narrow write merges into the value by size. Writes to a
+/// plain register replace those bytes; writes to a write-1-to-clear register clear the bits
+/// written as 1. Writes to unregistered addresses are accepted and only logged.
 #[derive(Debug, Default, Clone)]
 pub struct DefaultMmr {
-    values: HashMap<u32, u32>,
+    regs: HashMap<u32, Register>,
     writes: Vec<(u32, u8, u32)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Register {
+    value: u32,
+    w1c: bool,
+}
+
 impl DefaultMmr {
-    /// Value that reads of `addr` return (until the firmware writes it).
+    /// Registers a plain read/write register at `addr` with reset value `value`.
     pub fn set(&mut self, addr: u32, value: u32) {
-        self.values.insert(addr, value);
+        self.regs.insert(addr, Register { value, w1c: false });
+    }
+
+    /// Registers a write-1-to-clear status register at `addr` with reset value `value`.
+    pub fn set_w1c(&mut self, addr: u32, value: u32) {
+        self.regs.insert(addr, Register { value, w1c: true });
     }
 
     /// Every write so far, in order, as `(addr, size, value)`.
     pub fn writes(&self) -> &[(u32, u8, u32)] {
         &self.writes
     }
+
+    /// The register an access at `addr` hits and the byte offset of `addr` within it.
+    fn lookup(&mut self, addr: u32) -> Option<(&mut Register, u32)> {
+        if self.regs.contains_key(&addr) {
+            return self.regs.get_mut(&addr).map(|r| (r, 0));
+        }
+        let word = addr & !3;
+        self.regs.get_mut(&word).map(|r| (r, addr - word))
+    }
 }
 
 impl MmrHandler for DefaultMmr {
     fn read(&mut self, addr: u32, size: u8) -> Option<u32> {
-        self.values.get(&addr).map(|v| v & size_mask(size))
+        self.lookup(addr)
+            .map(|(r, off)| (r.value >> (8 * off)) & size_mask(size))
     }
 
     fn write(&mut self, addr: u32, size: u8, v: u32) -> bool {
         self.writes.push((addr, size, v));
-        self.values.insert(addr, v);
+        if let Some((r, off)) = self.lookup(addr) {
+            let mask = size_mask(size).checked_shl(8 * off).unwrap_or(0);
+            let bits = v.checked_shl(8 * off).unwrap_or(0) & mask;
+            r.value = if r.w1c {
+                r.value & !bits
+            } else {
+                (r.value & !mask) | bits
+            };
+        }
         true
     }
 }

@@ -216,11 +216,13 @@ pub fn prepare(elf: &Path, mmr: Box<dyn MmrHandler>) -> anyhow::Result<Machine> 
     Ok(m)
 }
 
-/// Peripheral registers the boot path reads, with the values it sees. Every register below is
-/// read at least once between the entry and the end of Init_Task (found by running the boot with
-/// unknown reads as errors); writes read back. Names come from the code that uses them (the BF70x
-/// HRM is not available): CONFIDENCE medium where the access pattern matches the ADI register
-/// layout, low otherwise. A read of any other MMR stops the boot with `UnmappedRead`.
+/// Peripheral registers the firmware reads (boot, audio blocks, MIDI, preset loads), with the
+/// values it sees. Every register below is read at least once (found by running with unknown
+/// reads as errors). Only registers listed here read back what the firmware writes to them
+/// ([`DefaultMmr`]); write-1-to-clear status registers are modelled as such (`set_w1c`). Names
+/// come from the code that uses them (the BF70x HRM is not available): CONFIDENCE medium where
+/// the access pattern matches the ADI register layout, low otherwise. A read of any other MMR
+/// stops execution with `UnmappedRead`.
 pub fn boot_mmr() -> DefaultMmr {
     let mut m = DefaultMmr::default();
     // ---- core MMRs (Blackfin core MMR offsets, base 0x1FC00000) ----
@@ -228,21 +230,32 @@ pub fn boot_mmr() -> DefaultMmr {
     // read-modify-writes them while setting up L1 and the CPLBs. Reset value assumed 0.
     m.set(0x1FC0_0004, 0); // DMEM_CONTROL
     m.set(0x1FC0_1004, 0); // IMEM_CONTROL
-                           // IPEND: FreeRTOS critical-section helpers (FUN_080edfc0 / FUN_080ee004) test
-                           // `IPEND & ~(IVG15 | bit 4)` to tell task level from interrupt level. Tasks and the C runtime
-                           // run at IVG15 after the startup's RAISE 15, so IVG15 (bit 15) is the only active level.
+
+    // EVT15: the startup stores the IVG15 vector (0x11A000CA) here and `enter_ivg15` reads it
+    // back to take the RAISE 15. EVT3: the interrupt-vector install helper FUN_080efe6a returns
+    // the previous vector (read after the startup wrote it). Reset values assumed 0.
+    m.set(0x1FC0_200C, 0); // EVT3
+    m.set(EVT15, 0);
+    // IPEND: FreeRTOS critical-section helpers (FUN_080edfc0 / FUN_080ee004) test
+    // `IPEND & ~(IVG15 | bit 4)` to tell task level from interrupt level. Tasks and the C runtime
+    // run at IVG15 after the startup's RAISE 15, so IVG15 (bit 15) is the only active level.
     m.set(0x1FC0_2108, 1 << 15); // IPEND
-                                 // ---- system MMRs ----
-                                 // Startup L1 parity scrub FUN_11a014b8: bit 16 clear -> rewrite every L1 word (harmless).
+
+    // ---- system MMRs ----
+    // Startup L1 parity scrub FUN_11a014b8: bit 16 clear -> rewrite every L1 word (harmless).
     m.set(0x2000_0060, 0);
     // CGU0 (base 0x20002000; FUN_080f79f4 decodes CTL MSEL 0x7F00 and DIV CSEL/SYSSEL/S0SEL/...):
     // CGU0_STAT: bit 0 clear = PLL not enabled -> every derived clock equals CLKIN (25 MHz,
     // FUN_080f7744(0, 25000000)). The real PLL setting is made by the LDR's init block, which
     // the emulator does not run; CONFIDENCE low (affects only clock bookkeeping, not audio).
     m.set(0x2000_2008, 0); // CGU0_STAT
-                           // SEC0 (system event controller): GCTL / GSTAT read-modify-written by FUN_080f8c5a /
-                           // FUN_080f8b58; SCTL[n] = 0x20004800 + 8n (n < 0x6B) read-modify-written by FUN_080f8d2c
-                           // (core target, bits 24-27) and FUN_080f8f20 (enable, bit 0) for each installed interrupt.
+
+    // Control register at 0x20004000: FUN_080f91aa sets / clears bit 0 (read-modify-write).
+    // Name unknown, CONFIDENCE low; reset value assumed 0.
+    m.set(0x2000_4000, 0);
+    // SEC0 (system event controller): GCTL / GSTAT read-modify-written by FUN_080f8c5a /
+    // FUN_080f8b58; SCTL[n] = 0x20004800 + 8n (n < 0x6B) read-modify-written by FUN_080f8d2c
+    // (core target, bits 24-27) and FUN_080f8f20 (enable, bit 0) for each installed interrupt.
     m.set(0x2000_4400, 0); // SEC0_GCTL
     m.set(0x2000_4404, 0); // SEC0_GSTAT
     for n in [1, 26, 32, 33, 34, 35, 41, 42, 43, 48, 60, 62] {
@@ -254,17 +267,50 @@ pub fn boot_mmr() -> DefaultMmr {
     m.set(0x2004_0024, 0); // PORTA_INEN
     m.set(0x2004_00A4, 0); // PORTB_INEN
     m.set(0x2004_0124, 0); // PORTC_INEN
-                           // TWI (I2C master, 16-bit registers, base 0x2004A000; FUN_080ebfb2 resets it: IMSK = 0,
-                           // MSTRSTAT = 0x3E and ISTAT = 0xFF write-1-to-clear, FIFOCTL flush bits 0-1).
+
+    // TWI (I2C master, 16-bit registers, base 0x2004A000; FUN_080ebfb2 resets it: IMSK = 0,
+    // MSTRSTAT = 0x3E and ISTAT = 0xFF write-1-to-clear, FIFOCTL flush bits 0-1). ISTAT is
+    // written but never read, so it is not listed.
     m.set(0x2004_A004, 0); // TWI_CTL
+    m.set(0x2004_A014, 0); // TWI_MSTRCTL (read-modify-written by FUN_080ebd3c)
+
+    // TWI_MSTRSTAT (read by FUN_080ec19a): write-1-to-clear; no transfer ever runs, so it reads
+    // 0 (no error, not busy) after the reset's clear. CONFIDENCE medium.
+    m.set_w1c(0x2004_A018, 0);
     m.set(0x2004_A028, 0); // TWI_FIFOCTL
-                           // TWI_FIFOSTAT: polled before each byte (0x080EBDDE); 0 = transmit FIFO empty.
+
+    // TWI_FIFOSTAT: polled before each byte (0x080EBDDE); 0 = transmit FIFO empty.
     m.set(0x2004_A02C, 0);
-    // SPI (adi_spi transfer start FUN_080ea488, register block at 0x20056004): status.
+    // Two instances of a peripheral at 0x2004E000 / 0x2004E080 (FUN_080eb252 / FUN_080eb090
+    // read-modify-write +0x0, +0x4 and +0x20). Name unknown, CONFIDENCE low; reset value 0.
+    for base in [0x2004_E000, 0x2004_E080] {
+        m.set(base, 0);
+        m.set(base + 0x4, 0);
+        m.set(base + 0x20, 0);
+    }
+    // SPI (adi_spi, register block at 0x20056004): CTL / RXCTL / TXCTL read-modify-written by
+    // FUN_080e997c / FUN_080e94a6 / FUN_080e991c (ADI SPI layout, CONFIDENCE medium) and the
+    // status polled by the transfer start FUN_080ea488.
+    m.set(0x2005_6004, 0); // SPI_CTL
+    m.set(0x2005_6008, 0); // SPI_RXCTL
+    m.set(0x2005_600C, 0); // SPI_TXCTL
     m.set(0x2005_6040, 0); // SPI_STAT
-                           // Peripheral at 0x20074000 opened by FUN_080e8014 (CTL = 0x2029, +8 = 0x2FFFF): the status
-                           // word at +0xC is read and written back (write-1-to-clear). Name unknown.
-    m.set(0x2007_400C, 0);
+
+    // Peripheral at 0x2005F000: FUN_080ed34e read-modify-writes +0x4 (bits 4-5) and +0x10.
+    // Name unknown, CONFIDENCE low; reset value 0.
+    m.set(0x2005_F004, 0);
+    m.set(0x2005_F010, 0);
+    // Peripheral at 0x20074000 opened by FUN_080e8014 (CTL = 0x2029, +8 = 0x2FFFF; FUN_080e7f74
+    // read-modify-writes CTL); the status word at +0xC is read and written back
+    // (write-1-to-clear). Name unknown, CONFIDENCE low.
+    m.set(0x2007_4000, 0);
+    m.set_w1c(0x2007_400C, 0);
+    // DMA channel status (ADI DMA layout, STAT at +0x30: bits 0-2 IRQDONE / ERR / PIRQ are
+    // write-1-to-clear, bits 8-10 RUN = 0 idle) of the two channels the SPORT driver
+    // FUN_080f522e checks before queueing a buffer. No DMA runs: idle, no flags. CONFIDENCE
+    // medium.
+    m.set_w1c(0x2007_E030, 0);
+    m.set_w1c(0x2007_F030, 0);
     m
 }
 

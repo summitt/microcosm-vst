@@ -142,8 +142,9 @@ Not modelled:
 
 **MMRs.** I logged every MMR access during 100 blocks and two MIDI CCs, with a recording handler
 wrapping the boot `DefaultMmr`.
-- The audio path itself **reads no MMR**. Task 4's write-then-read fallback is therefore not
-  relied on: there is no DMA status and no write-1-to-clear register.
+- The audio path itself **reads no MMR**, so no write-then-read behaviour is relied on there.
+  (The write-then-read fallback of Task 4 has since been removed: only registers listed in
+  `boot_mmr` read back, see emulator-boot.md.)
 - The only accesses are two GPIO writes when the effect is engaged: 0x20040090 = 2, then
   0x20040094 = 1 and 3. These are the bypass relay via FUN_11a0bf46, from FUN_11a01c4a, which the
   callback calls when obj+0x10ED is set.
