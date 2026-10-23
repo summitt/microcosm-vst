@@ -41,3 +41,22 @@ fn labels_match_panel() {
     assert_eq!(knob_label(KnobId::Space), ("SPACE", Some("REVERB TIME")));
     assert_eq!(knob_label(KnobId::Activity), ("ACTIVITY", None));
 }
+
+use mc_plugin::editor::knob::{scroll_value, snap_normalized};
+
+#[test]
+fn snap_to_steps() {
+    // 6 subdivisions = 5 steps; step centres at i/5.
+    assert!((snap_normalized(0.37, Some(5)) - 0.4).abs() < 1e-6);
+    assert_eq!(snap_normalized(1.2, Some(5)), 1.0);
+    assert_eq!(snap_normalized(0.37, None), 0.37);
+}
+
+#[test]
+fn scroll_steps_enum_and_continuous() {
+    assert!((scroll_value(0.4, 1.0, Some(5)) - 0.6).abs() < 1e-6);
+    assert!((scroll_value(0.4, -1.0, Some(5)) - 0.2).abs() < 1e-6);
+    assert_eq!(scroll_value(1.0, 3.0, Some(5)), 1.0);
+    assert_eq!(scroll_value(0.0, -1.0, Some(2)), 0.0);
+    assert!((scroll_value(0.5, 2.0, None) - 0.52).abs() < 1e-6);
+}

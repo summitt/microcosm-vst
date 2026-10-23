@@ -26,6 +26,26 @@ pub fn drag_value(start: f32, dy_px: f32, fine: bool) -> f32 {
     (start - dy_px / full).clamp(0.0, 1.0)
 }
 
+/// Snaps `v` to the nearest step centre of a stepped (enum) param; continuous params pass through.
+pub fn snap_normalized(v: f32, step_count: Option<usize>) -> f32 {
+    match step_count {
+        Some(n) if n > 0 => ((v.clamp(0.0, 1.0) * n as f32).round() / n as f32).clamp(0.0, 1.0),
+        _ => v.clamp(0.0, 1.0),
+    }
+}
+
+/// Value after scrolling `notches` wheel notches. Continuous params move 1/100 per notch;
+/// stepped params move `notches.round()` whole steps from their current step.
+pub fn scroll_value(cur: f32, notches: f32, step_count: Option<usize>) -> f32 {
+    match step_count {
+        Some(n) if n > 0 => {
+            let idx = (cur.clamp(0.0, 1.0) * n as f32).round() + notches.round();
+            (idx.clamp(0.0, n as f32)) / n as f32
+        }
+        _ => (cur + notches * SCROLL_STEP).clamp(0.0, 1.0),
+    }
+}
+
 /// Param ID driven by a knob (`shift` selects the Shift-layer function).
 pub fn knob_param(k: KnobId, shift: bool) -> &'static str {
     use KnobId::*;
@@ -61,17 +81,32 @@ fn override_bit(id: &str) -> u32 {
 /// Editor-side knob state: param handles plus the drag in progress.
 pub struct Knobs {
     params: HashMap<String, ParamPtr>,
-    drag: Option<(KnobId, &'static str, f32, f32)>, // knob, param, start value, accumulated dy
+    drag: Option<Drag>,
+    scroll_acc: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    knob: KnobId,
+    param: &'static str,
+    start: f32,
+    dy: f32,
+    fine: bool,
 }
 
 impl Knobs {
     /// `params` must stay alive as long as this value (the editor holds the `Arc`).
     pub fn new(map: Vec<(String, ParamPtr, String)>) -> Self {
-        Self { params: map.into_iter().map(|(id, p, _)| (id, p)).collect(), drag: None }
+        Self { params: map.into_iter().map(|(id, p, _)| (id, p)).collect(), drag: None, scroll_acc: 0.0 }
     }
 
     fn ptr(&self, id: &str) -> Option<ParamPtr> {
         self.params.get(id).copied()
+    }
+
+    fn steps(&self, id: &str) -> Option<usize> {
+        // SAFETY: see `value`.
+        self.ptr(id).and_then(|p| unsafe { p.step_count() })
     }
 
     fn value(&self, id: &str) -> f32 {
@@ -119,36 +154,53 @@ impl Knobs {
                     self.end(setter, id);
                 }
             } else if resp.drag_started() {
-                self.drag = Some((k, id, self.value(id), 0.0));
+                self.drag = Some(Drag { knob: k, param: id, start: self.value(id), dy: 0.0, fine });
                 self.begin(setter, id);
             }
-            if let Some((dk, did, start, ref mut dy)) = self.drag {
-                if dk == k && resp.dragged() {
-                    *dy += resp.drag_delta().y;
-                    let v = drag_value(start, *dy, fine);
-                    self.set(setter, did, v);
+            if let Some(d) = self.drag.as_mut() {
+                if d.knob == k && resp.dragged() {
+                    if d.fine != fine {
+                        // Modifier changed mid-drag: continue from the current position.
+                        d.start = drag_value(d.start, d.dy, d.fine);
+                        d.dy = 0.0;
+                        d.fine = fine;
+                    }
+                    d.dy += resp.drag_delta().y;
+                    let (param, v) = (d.param, drag_value(d.start, d.dy, d.fine));
+                    let v = snap_normalized(v, self.steps(param));
+                    self.set(setter, param, v);
                 }
             }
             if resp.drag_stopped() {
-                if let Some((dk, did, ..)) = self.drag {
-                    if dk == k {
-                        self.end(setter, did);
+                if let Some(d) = self.drag {
+                    if d.knob == k {
+                        self.end(setter, d.param);
                         self.drag = None;
                     }
                 }
             }
             if resp.hovered() && scroll != 0.0 && self.drag.is_none() {
-                let v = (self.value(id) + scroll / SCROLL_PX_PER_NOTCH * SCROLL_STEP).clamp(0.0, 1.0);
-                self.begin(setter, id);
-                self.set(setter, id, v);
-                self.end(setter, id);
+                let mut notches = scroll / SCROLL_PX_PER_NOTCH;
+                if self.steps(id).is_some() {
+                    // Stepped: accumulate until a whole notch has been scrolled.
+                    self.scroll_acc += notches;
+                    notches = self.scroll_acc.trunc();
+                    self.scroll_acc -= notches;
+                }
+                if notches != 0.0 {
+                    let v = scroll_value(self.value(id), notches, self.steps(id));
+                    self.begin(setter, id);
+                    self.set(setter, id, v);
+                    self.end(setter, id);
+                }
             }
 
             let primary_id = knob_param(k, false);
             let shift_id = knob_param(k, true);
             let (label, sec) = knob_label(k);
             let has_shift_fn = shift_id != primary_id;
-            let value = self.value(id);
+            let shown = self.drag.filter(|d| d.knob == k).map_or(id, |d| d.param);
+            let value = self.value(shown);
             paint_knob(ui.painter(), rect.center(), value, shift && has_shift_fn, resp.hovered());
             paint_labels(ui.painter(), rect, label, sec, shift && has_shift_fn);
 
