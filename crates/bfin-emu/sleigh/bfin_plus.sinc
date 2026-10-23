@@ -22,8 +22,8 @@ REL32: dest is x0_15; il [ dest = inst_start + ((x0_15 << 16) | il); ] { export 
 # ---- Jump32: C = bit 57 (w9), REL = bit 48 (w0) --------------------------------
 INSN:"JUMP.A" ABS32 is op=0xdc00; ABS32; t0_15 { goto ABS32; }
 INSN:"JUMP"   REL32 is op=0xdc01; REL32; t0_15 { goto REL32; }
-INSN:"CALL.A" ABS32 is op=0xde00; ABS32; t0_15 { RETS = inst_next; call ABS32; }
-INSN:"CALL"   REL32 is op=0xde01; REL32; t0_15 { RETS = inst_next; call REL32; }
+INSN:"CALL.A" ABS32 is op=0xde00 & callret; ABS32; t0_15 { RETS = callret; call ABS32; }
+INSN:"CALL"   REL32 is op=0xde01 & callret; REL32; t0_15 { RETS = callret; call REL32; }
 
 # ---- LdImm: 0xDA00 | GRP<<3 | REG ------------------------------------------------
 INSN:^psr "=" IMM32 is w6_15=0x368 & psr; IMM32; t0_15 { psr = IMM32; }

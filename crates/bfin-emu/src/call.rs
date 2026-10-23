@@ -56,24 +56,37 @@ impl Machine {
     }
 
     /// Reads guest memory; unmapped memory yields `UnmappedRead` (pc = current PC).
+    /// 1-, 2- and 4-byte reads are single accesses (as an MMR handler sees a guest load).
     pub fn try_read_bytes(&self, a: u32, n: usize) -> Result<Vec<u8>, EmuError> {
-        let mut buf = vec![0u8; n];
         let mut vm = self.vm.borrow_mut();
         let pc = vm.cpu.read_pc() as u32;
-        vm.cpu
-            .mem
-            .read_bytes(a.into(), &mut buf, perm::NONE)
-            .map_err(|_| EmuError::UnmappedRead { pc, addr: a })?;
-        Ok(buf)
+        let mem = &mut vm.cpu.mem;
+        let addr = a.into();
+        let r = match n {
+            1 => mem.read::<1>(addr, perm::NONE).map(Vec::from),
+            2 => mem.read::<2>(addr, perm::NONE).map(Vec::from),
+            4 => mem.read::<4>(addr, perm::NONE).map(Vec::from),
+            _ => {
+                let mut buf = vec![0u8; n];
+                mem.read_bytes(addr, &mut buf, perm::NONE).map(|()| buf)
+            }
+        };
+        r.map_err(|_| EmuError::UnmappedRead { pc, addr: a })
     }
 
     /// Writes guest memory; unmapped memory yields `UnmappedWrite` (pc = current PC).
+    /// 1-, 2- and 4-byte writes are single accesses.
     pub fn try_write_bytes(&mut self, a: u32, b: &[u8]) -> Result<(), EmuError> {
         let cpu = &mut self.vm.get_mut().cpu;
         let pc = cpu.read_pc() as u32;
-        cpu.mem
-            .write_bytes(a.into(), b, perm::NONE)
-            .map_err(|_| EmuError::UnmappedWrite { pc, addr: a })
+        let addr = a.into();
+        let r = match *b {
+            [x] => cpu.mem.write(addr, [x], perm::NONE),
+            [x, y] => cpu.mem.write(addr, [x, y], perm::NONE),
+            [x, y, z, w] => cpu.mem.write(addr, [x, y, z, w], perm::NONE),
+            _ => cpu.mem.write_bytes(addr, b, perm::NONE),
+        };
+        r.map_err(|_| EmuError::UnmappedWrite { pc, addr: a })
     }
 
     pub fn try_read_u32(&self, a: u32) -> Result<u32, EmuError> {
@@ -122,8 +135,12 @@ impl Machine {
                     target: pc,
                 })?;
                 f(self)?;
-                let rets = self.reg(Reg::RETS);
-                self.set_pc(rets);
+                // A handler that transfers control itself (the JUMP-entered switch helper) moves
+                // PC; every other routine returns to RETS.
+                if self.pc() == pc {
+                    let rets = self.reg(Reg::RETS);
+                    self.set_pc(rets);
+                }
                 continue;
             }
             let executed = self.insn_count() - start;

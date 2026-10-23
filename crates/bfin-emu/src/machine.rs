@@ -17,6 +17,8 @@ pub struct Machine {
     // register-handler bookkeeping) but are logically read-only.
     pub(crate) vm: RefCell<Vm>,
     pub(crate) rom: crate::call::RomTable,
+    /// I/O handler id once [`Machine::set_mmr_handler`] has mapped the MMR range.
+    pub(crate) mmr: Option<icicle_cpu::mem::IoHandler>,
 }
 
 impl Machine {
@@ -30,6 +32,7 @@ impl Machine {
         Ok(Machine {
             vm: RefCell::new(vm),
             rom: Default::default(),
+            mmr: None,
         })
     }
 
@@ -112,6 +115,18 @@ impl Machine {
             }
         };
         let var = varnode(cpu, &name);
+        cpu.write_reg(var, v.into());
+    }
+
+    /// The CC (condition code) flag, ASTAT bit 5.
+    pub fn cc(&self) -> bool {
+        let cpu = &mut self.vm.borrow_mut().cpu;
+        cpu.read_reg(varnode(cpu, "CC")) & 1 != 0
+    }
+
+    pub fn set_cc(&mut self, v: bool) {
+        let cpu = &mut self.vm.get_mut().cpu;
+        let var = varnode(cpu, "CC");
         cpu.write_reg(var, v.into());
     }
 

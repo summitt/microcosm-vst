@@ -122,8 +122,8 @@ INSN:"EMUEXCPT" is op=0x0025 { emuexcpt(); }
 INSN:"CLI" dr0 is w4_15=0x003 & w3=0 & dr0 { dr0 = IMASK; IMASK = 0; }
 INSN:"STI" dr0 is w4_15=0x004 & w3=0 & dr0 { IMASK = dr0; }
 INSN:"JUMP" "(" pr0 ")" is w4_15=0x005 & w3=0 & pr0 { goto [pr0]; }
-INSN:"CALL" "(" pr0 ")" is w4_15=0x006 & w3=0 & pr0 { RETS = inst_next; call [pr0]; }
-INSN:"CALL" "(PC +" pr0 ")" is w4_15=0x007 & w3=0 & pr0 { local t:4 = inst_start + pr0; RETS = inst_next; call [t]; }
+INSN:"CALL" "(" pr0 ")" is w4_15=0x006 & w3=0 & pr0 & callret { RETS = callret; call [pr0]; }
+INSN:"CALL" "(PC +" pr0 ")" is w4_15=0x007 & w3=0 & pr0 & callret { local t:4 = inst_start + pr0; RETS = callret; call [t]; }
 INSN:"JUMP" "(PC +" pr0 ")" is w4_15=0x008 & w3=0 & pr0 { local t:4 = inst_start + pr0; goto [t]; }
 INSN:"RAISE" w0_3 is w4_15=0x009 & w0_3 { raise(w0_3:1); }
 INSN:"EXCPT" w0_3 is w4_15=0x00a & w0_3 { excpt(w0_3:1); }

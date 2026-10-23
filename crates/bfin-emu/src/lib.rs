@@ -8,9 +8,12 @@ mod call;
 mod error;
 mod loader;
 mod machine;
+pub mod mmr;
 mod reg;
+pub mod rom;
 
 pub use call::RomFn;
 pub use error::EmuError;
 pub use machine::Machine;
+pub use mmr::{DefaultMmr, MmrHandler};
 pub use reg::Reg;
