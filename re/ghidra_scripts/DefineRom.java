@@ -15,6 +15,7 @@ public class DefineRom extends GhidraScript {
     Function f = getFunctionAt(ad);
     if (f == null) f = currentProgram.getFunctionManager().createFunction(name, ad, new AddressSet(ad), SourceType.USER_DEFINED);
     else f.setName(name, SourceType.USER_DEFINED);
+    f.setNoReturn(false);
     return f;
   }
   void sig(long a, String name, DataType ret, DataType... ps) throws Exception {
@@ -34,6 +35,8 @@ public class DefineRom extends GhidraScript {
         FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED);
   }
   public void run() throws Exception {
+    // ROM bodies are not loaded, so discovery would wrongly mark them non-returning.
+    setAnalysisOption(currentProgram, "Non-Returning Functions - Discovered", "false");
     sig(0x04021ac0L, "f_mul", F, F, F);
     sig(0x040218e2L, "f_add", F, F, F);
     sig(0x040218e0L, "f_sub", F, F, F);
@@ -52,7 +55,7 @@ public class DefineRom extends GhidraScript {
     sig(0x0401cfb8L, "sinf", F, F);
     sig(0x040201c4L, "memcpy", P, P, P, I);
     sig(0x04022ea8L, "memset", P, P, I, I);
-    fn(0x040212ccL, "rom_040212cc");
+    sig(0x040212ccL, "f_to_fr32", I, F);
     fn(0x04018634L, "rom_gen_window");
     fn(0x0401730cL, "rom_vec_0401730c");
     fn(0x0401acfcL, "rom_vec_0401acfc");
@@ -64,6 +67,10 @@ public class DefineRom extends GhidraScript {
     fn(0x04015188L, "rom_math_04015188");
     fn(0x040213d4L, "f_to_40bit");
     fn(0x040216d8L, "f_from_40bit");
+    for (Function f : currentProgram.getFunctionManager().getFunctions(toAddr(0x04000000L), true)) {
+      if (f.getEntryPoint().getOffset() >= 0x04080000L) break;
+      f.setNoReturn(false);
+    }
     println("ROM helpers defined");
   }
 }

@@ -72,3 +72,62 @@ Audio:
    (likely the DDR code/tables at `0x8C04xxxx`, e.g. `0x8C055A14` looks like ARP step tables).
 3. Voice struct layout (0x748): playback rate, start/length, window/envelope, filter, bitcrush.
 4. Reverb (4 modes), pitch modulation, resonant LPF, looper — each at the end of the chain per the manual.
+
+## Findings (agent pass 1)
+
+Details, excerpts and constants are in `findings/` (`voice_engine.md`, `presets.md`, `controls.md`,
+`rom_helpers.md`, `preset_registrations.tsv`, `engine_accessors.txt`, `*.c` decompile excerpts).
+
+### Toolchain changes (all reproducible)
+
+* Pipeline (fresh import, ~5 min):
+  `analyzeHeadless <proj> microcosm -import build/mc_app.elf -processor Blackfin:LE:32:default -cspec default
+  -scriptPath ghidra_scripts -preScript SetLRegsZero.java -preScript DefineRom.java
+  -postScript SeedLinkFunctions.java -postScript FixSplitPrologues.java -postScript RecoverRomSwitches.java
+  -postScript RomFixups.java -postScript DefineRom.java -postScript ExportXrefs.java <out>
+  -postScript AsmAll.java <out>/asm.tsv -postScript ExportDecomp.java <out>`
+* `SetLRegsZero` (CCES ABI: L0–L3 = 0 → no circular-buffer noise), `DefineRom` (names/types ~30 ROM helpers, float
+  compares return in CC, disables non-return discovery), `RomFixups` (one-halfword ROM bodies so f_add/f_sub stay
+  apart), `SeedLinkFunctions` (now backs up over `Px = Ry` moves before LINK and seeds already-disassembled code →
+  171 functions in the DDR preset code), `FixSplitPrologues`, `RecoverRomSwitches` (23/23 ROM sparse switches).
+* SLEIGH: ROM switch helper `JUMP.A 0x04022A84` modelled as table lookup + indirect branch (`sleigh/bfin_plus.sinc`).
+  cspec: stack arguments at `[SP+12]`, 64-bit return in R1:R0 (`sleigh/blackfin.cspec`, installed copy in the
+  extension).
+* Query tools: `tools/ghq.sh dec|asm|range|all OUT ADDR…` (read-only), `ghidra_export/asm.tsv` (every instruction).
+  Note: in zsh pass address lists via `xargs` (unquoted `$var` is not word-split).
+
+### Q1 — vtables / modules: answered
+
+Each vtable = {dtor, deleting dtor, process}. `0x11B00C7C` → `FUN_080BA72C` = 12-voice granular engine (instance
+`0x08006450`); `0x11B00E74` → `FUN_11A08F54` = **phrase looper** (instance `0x0800C480`). Reverb is not a module:
+it is inside the main process (`FUN_11A02C94` candidate). Signal chain order in `voice_engine.md`.
+
+### Q2 — preset selection: mostly answered
+
+PC → `FUN_080DF6FC` → `FUN_080D7058` (pending) → `FUN_080DCE78` → `FUN_080E0640(effect, variant)` → descriptor
+`0x1190173C[effect*4+variant]`, apply callback `desc+8` runs once; step clock `FUN_080E06B6` advances
+`(tick/div) % desc.steps`. All 44 apply callbacks + step counts tabulated (`preset_registrations.tsv`); they live in
+the DDR code `0x8C040900–0x8C055A10` and drive the engine through ~40 setter calls, with per-effect step logic in
+L2 (e.g. ARP `FUN_080CAC9A`: steps = int(Activity·7)+1). Effect order assumed = PC chart order (inference).
+
+### Q3 — voice struct: partially answered
+
+Grain trigger `FUN_080B8C68` and render `FUN_080B93DC` read; field map in `voice_engine.md` (length, start,
+direction, speed mode 1×/2×/4×/fractional, window shapes {flat, decay, triangle, rise, sqrt, trapezoid}, L/R gains,
+onset-follow, repeat interval modes). Record buffer 0x180000 samples. Not yet: inner interpolation loop, bit-crusher,
+per-voice filter internals.
+
+### Q4 — knob mapping: answered for the global layer
+
+Full CC table, knob objects, primary/shift functions and curves in `controls.md`: Filter `0.74·x/0.5` knee at 0.5,
+Resonance `min(0.9x,0.9)`, Space/Mix/LoopLevel/ModDepth dead-zone `clamp(1.2x−0.1)`, Space quantised to 32 steps,
+reverb mode `clamp(int(4x),0,3)`, looper speed piecewise curve, Mix/Space crossfade law, 256-sample gain ramps.
+Activity and Repeats are interpreted per preset inside the step callbacks (to be read per effect).
+
+### Open (next pass)
+
+1. Per-effect step callbacks (11 large L2 functions + DDR helpers) → exact behaviour of Activity/Repeats/Shape per preset.
+2. Reverb (`FUN_11A02C94`, tables at `0x8C000054/60` stride 40 bytes), pitch-mod delay `FUN_11A08298`, global LPF
+   (`app+0x4760` → where applied), per-voice filter `0x11A07xxx`, bit-crush.
+3. Voice inner loop / interpolation; onset detector `0x0800D078` (`FUN_080C0BE8/0C28` attack/release).
+4. Verify effect-group order against manual-specific traits (e.g. TUNNEL-C/WARP-B band-pass, *-D bit-crush).
