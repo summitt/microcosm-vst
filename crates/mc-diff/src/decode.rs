@@ -11,7 +11,10 @@ use mc_dsp::chain::pitch_mod::{PitchMod, DELAY_LEN};
 use mc_dsp::chain::reverb::{
     Allpass, Diffuser, Fades, Reverb, ALLPASS_LEN, DIFFUSER_DELAYS, DIFFUSER_LEN,
 };
-use mc_dsp::voice::{OnsetHistory, Rng, Voice};
+use mc_dsp::voice::delay::LINE_LEN;
+use mc_dsp::voice::engine::{LAUNCHERS, SCRATCH_LEN, TEMPO_DIVISIONS, VOICES};
+use mc_dsp::voice::voice::RECORD_LEN;
+use mc_dsp::voice::{GrainEngine, Launcher, OnsetHistory, Rng, Voice};
 
 /// Address of the first `fir_fr32` state of the input stage (the second codec word's channel);
 /// the first word's state follows at +0xA0. Each is `{h, d, p, k, l}` (5 words) followed by its
@@ -659,18 +662,27 @@ voice_layout! {
     0x278 b no_window,
     0x27A b index,
     0x27C w trigger_time,
+    0x280 w tempo_free,
+    0x284 b unk_284,
+    0x2B0 f unk_2b0,
     0x30C w xfade_index,
     0x310 w fade_long,
     0x314 w fade_long_end,
     0x318 w fade_short,
     0x31C w fade_short_end,
     0x32C b onset_follow,
+    0x330 w onset_offset,
     0x334 w onset_mode,
     0x338 w onset_used,
+    0x34C b retrigger,
     0x34D b active,
     0x34E b random_len_range,
     0x350 w len_min,
     0x354 w len_max,
+    0x358 w gain,
+    0x35C w gain_level,
+    0x360 w level,
+    0x364 w gain_now,
     0x370 w dir_req,
     0x374 w dir,
     0x37C w speed_req,
@@ -691,7 +703,9 @@ voice_layout! {
     0x458 a16 rate_block,
     0x4DC b filter_on,
     0x4DD b frac_rate,
+    0x4E0 a rate_init,
     0x5B4 w rate_cap,
+    0x5D8 b unk_5d8,
 }
 
 /// The random generator's state block (0x080FA710..0x080FA79C).
@@ -724,4 +738,322 @@ pub fn decode_onset_history(engine: &[u8]) -> OnsetHistory {
         time: std::array::from_fn(|i| word(engine, ONSET_TIME + 4 * i) as u32),
         valid: std::array::from_fn(|i| engine[ONSET_VALID + i]),
     }
+}
+
+/// The grain engine object (re/findings/grain-engine.md §2).
+pub const ENGINE: u32 = 0x0800_6450;
+/// Engine bytes [`decode_grain_engine_into`] needs (up to the voice gain step at +0x6024).
+pub const ENGINE_LEN: usize = 0x6028;
+/// Offset of voice 0 in the engine.
+pub const ENGINE_VOICES: usize = 0x1F0;
+/// Offset of the record buffer's pointer in the engine (the buffer is 0x180000 left words,
+/// then 0x180000 right words).
+pub const ENGINE_RECORD_PTR: usize = 0x78;
+/// Offsets of the delay, its feedback filter and the launchers in the engine.
+pub const ENGINE_DELAY: usize = 0x5E78;
+pub const ENGINE_DELAY_FILTER: usize = 0x5F98;
+pub const ENGINE_LAUNCHERS: usize = 0x5C40;
+pub const LAUNCHER_LEN: usize = 0x70;
+pub const ENGINE_SCRATCH: usize = 0x5BAC;
+/// Globals the engine owns: the release step, the frozen onset clock and the delay's feedback
+/// pair.
+pub const RELEASE_STEP: u32 = 0x1190_3344;
+pub const HOLD_CLOCK: u32 = 0x8C00_01D4;
+pub const DELAY_FEEDBACK: u32 = 0x1190_32C4;
+/// The delay's lines (left, right), 0x8000 words each.
+pub const DELAY_LINES: [u32; 2] = [0x8C00_098C, 0x8C02_098C];
+/// The sample clock.
+pub const CLOCK: u32 = 0x11B0_0968;
+
+/// The engine-owned globals outside the engine object, decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineGlobals {
+    pub release_step: i32,
+    pub hold_clock: i32,
+    pub delay_feedback: [i32; 2],
+}
+
+/// The globals of [`EngineGlobals`] from a machine-independent byte source: `read(addr, len)`.
+pub fn decode_engine_globals(read: impl Fn(u32, usize) -> Vec<u8>) -> EngineGlobals {
+    let fb = read(DELAY_FEEDBACK, 8);
+    EngineGlobals {
+        release_step: word(&read(RELEASE_STEP, 4), 0),
+        hold_clock: word(&read(HOLD_CLOCK, 4), 0),
+        delay_feedback: [word(&fb, 0), word(&fb, 4)],
+    }
+}
+
+macro_rules! engine_layout {
+    ($($off:literal $kind:ident $($f:ident).+),* $(,)?) => {
+        fn decode_engine_scalars(e: &mut GrainEngine, b: &[u8]) {
+            $( e.$($f).+ = voice_layout!(@get $kind b $off); )*
+        }
+
+        /// `(name, start, end)` of every scalar engine field [`decode_grain_engine_into`]
+        /// reads (the voices, onsets, launchers, scratch block and delay filter are covered by
+        /// [`engine_byte_modelled`] too).
+        pub const ENGINE_FIELDS: &[(&str, usize, usize)] = &[
+            $( (stringify!($($f).+), $off, $off + voice_layout!(@size $kind)) ),*
+        ];
+
+        fn engine_scalar_bits(e: &GrainEngine, out: &mut Vec<(String, u64)>) {
+            $( voice_layout!(@bits $kind out stringify!($($f).+), e.$($f).+); )*
+        }
+    };
+}
+
+engine_layout! {
+    0x03D b enabled,
+    0x080 w16 out_l,
+    0x0C0 w16 out_r,
+    0x100 w steal_voice,
+    0x104 b unk_104,
+    0x108 w length_voice,
+    0x10C w length_scaled,
+    0x110 b unk_110,
+    0x118 b fade_out,
+    0x11C w fade_step,
+    0x120 w gain,
+    0x124 w gain_target,
+    0x12C w write_pos,
+    0x144 b initialized,
+    0x17C f voice_spread,
+    0x180 w voice_count,
+    0x184 w voice_spread_count,
+    0x188 w unk_188,
+    0x18C w render_count,
+    0x190 w voice_budget,
+    0x19C w current_voice,
+    0x1A0 f random_len_max,
+    0x1A4 w interval_arg,
+    0x1D8 b hold,
+    0x1DC w hold_until,
+    0x1E0 w record_level,
+    0x1E8 w hold_settle_until,
+    0x1EC b next_index,
+    0x5950 w pan_centred,
+    0x5954 b cleared,
+    0x5958 w cleared_time,
+    0x5AFC w onset_next,
+    0x5B00 w onset_window,
+    0x5B04 w onset_window_req,
+    0x5B08 b onset_window_changed,
+    0x5B0C w onset_window_time,
+    0x5B10 w last_onset,
+    0x5E70 w delay_level,
+    0x5E78 w delay.unk_00,
+    0x5E7C w delay.state,
+    0x5F10 a delay.settle,
+    0x5F18 w delay.settle_count,
+    0x5F1C a delay.xfade,
+    0x5F28 w delay.gain,
+    0x5F2C w delay.level_target,
+    0x5F38 b delay.clear,
+    0x5F4C w delay.xfade_len,
+    0x5F5C w delay.out_l,
+    0x5F60 w delay.out_r,
+    0x5F68 w delay.level,
+    0x5F74 w delay.delay_l,
+    0x5F78 w delay.delay_r,
+    0x5F7C w delay.read_r,
+    0x5F80 w delay.target_l,
+    0x5F84 w delay.target_r,
+    0x5F88 w delay.read_l,
+    0x5F8C w delay.write,
+    0x5F90 w delay.unk_118,
+    0x5F94 b delay.on,
+    0x5FD4 w active_voices,
+    0x5FD8 b clear_onsets,
+    0x5FD9 b clear_trigger_times,
+    0x5FFC w feedback_from,
+    0x6000 w feedback_req,
+    0x6004 w feedback_voice,
+    0x6008 w feedback_xfade,
+    0x600C w feedback,
+    0x6024 w voice_gain_step,
+}
+
+/// Launcher bytes [`decode_launcher`] reads (the rest, +0x12, +0x13, +0x3D..+0x3F, is not
+/// modelled).
+const LAUNCHER_FIELDS: [(usize, usize); 6] = [
+    (0x00, 0x12),
+    (0x14, 0x28),
+    (0x28, 0x30),
+    (0x30, 0x3C),
+    (0x3C, 0x3D),
+    (0x40, 0x70),
+];
+
+/// One launcher state (engine+0x5C40 + 0x70 i) from its 0x70 bytes.
+pub fn decode_launcher(b: &[u8]) -> Launcher {
+    Launcher {
+        count: word(b, 0x00),
+        last_time: word(b, 0x04) as u32,
+        start_time: word(b, 0x08) as u32,
+        interval: word(b, 0x0C) as u32,
+        due: b[0x10],
+        unk_11: b[0x11],
+        voice: word(b, 0x14),
+        unk_18: std::array::from_fn(|i| word(b, 0x18 + 4 * i)),
+        len: float(b, 0x28),
+        len_arg: float(b, 0x2C),
+        unk_30: std::array::from_fn(|i| word(b, 0x30 + 4 * i)),
+        unk_3c: b[0x3C],
+        unk_40: std::array::from_fn(|i| word(b, 0x40 + 4 * i)),
+    }
+}
+
+fn launcher_bits(l: &Launcher, p: &str, out: &mut Vec<(String, u64)>) {
+    let w = |x: i32| x as u32 as u64;
+    out.push((format!("{p}.count"), w(l.count)));
+    out.push((format!("{p}.last_time"), l.last_time as u64));
+    out.push((format!("{p}.start_time"), l.start_time as u64));
+    out.push((format!("{p}.interval"), l.interval as u64));
+    out.push((format!("{p}.due"), l.due as u64));
+    out.push((format!("{p}.unk_11"), l.unk_11 as u64));
+    out.push((format!("{p}.voice"), w(l.voice)));
+    out.push((format!("{p}.len"), l.len.to_bits() as u64));
+    out.push((format!("{p}.len_arg"), l.len_arg.to_bits() as u64));
+    out.push((format!("{p}.unk_3c"), l.unk_3c as u64));
+    for (i, x) in l
+        .unk_18
+        .iter()
+        .chain(&l.unk_30)
+        .chain(&l.unk_40)
+        .enumerate()
+    {
+        out.push((format!("{p}.unk[{i}]"), w(*x)));
+    }
+}
+
+/// Decodes the engine's state into `e`: every modelled field of the engine bytes `engine`
+/// (from [`ENGINE`], at least [`ENGINE_LEN`]), the 12 voices, the generator (`rng`, the
+/// [`RNG_STATE_LEN`] bytes at [`RNG_STATE`]) and `globals`. The record buffer, the delay lines
+/// and the edge-fade tables are left as they are (see [`decode_grain_engine`]).
+pub fn decode_grain_engine_into(
+    e: &mut GrainEngine,
+    engine: &[u8],
+    rng: &[u8],
+    globals: &EngineGlobals,
+) {
+    decode_engine_scalars(e, engine);
+    for (k, v) in e.voices.iter_mut().enumerate() {
+        let at = ENGINE_VOICES + k * VOICE_LEN;
+        *v = decode_voice(&engine[at..at + VOICE_LEN]);
+    }
+    e.onsets = decode_onset_history(engine);
+    e.scratch
+        .copy_from_slice(&engine[ENGINE_SCRATCH..ENGINE_SCRATCH + SCRATCH_LEN]);
+    for (i, l) in e.launchers.iter_mut().enumerate() {
+        let at = ENGINE_LAUNCHERS + i * LAUNCHER_LEN;
+        *l = decode_launcher(&engine[at..at + LAUNCHER_LEN]);
+    }
+    let f = ENGINE_DELAY_FILTER;
+    e.delay.filter = decode_band_filter(&engine[f..f + BAND_FILTER_LEN]);
+    e.delay.filter_out = [word(engine, f + 0x2C), word(engine, f + 0x30)];
+    for (i, t) in e.tempo_lengths.iter_mut().enumerate() {
+        *t = float(engine, 0x5FDC + 4 * i);
+    }
+    e.rng = decode_rng(rng);
+    e.release_step = globals.release_step;
+    e.hold_clock = globals.hold_clock;
+    e.delay.fb_l = globals.delay_feedback[0];
+    e.delay.fb_r = globals.delay_feedback[1];
+}
+
+/// The whole grain engine: [`decode_grain_engine_into`] on a new engine, plus the record
+/// buffer (`record`: 0x180000 left words then 0x180000 right words from `*(engine+0x78)`) and
+/// the delay lines (`delay_l`, `delay_r`: 0x8000 words each from [`DELAY_LINES`]).
+pub fn decode_grain_engine(
+    engine: &[u8],
+    rng: &[u8],
+    globals: &EngineGlobals,
+    record: &[u8],
+    delay_l: &[u8],
+    delay_r: &[u8],
+) -> GrainEngine {
+    let mut e = GrainEngine::new();
+    decode_grain_engine_into(&mut e, engine, rng, globals);
+    let n = RECORD_LEN as usize;
+    for i in 0..n {
+        e.record
+            .write(i as i32, word(record, 4 * i), word(record, 4 * (n + i)));
+    }
+    for i in 0..LINE_LEN {
+        e.delay.line_l[i] = word(delay_l, 4 * i);
+        e.delay.line_r[i] = word(delay_r, 4 * i);
+    }
+    e
+}
+
+/// Whether engine byte `off` belongs to a field [`decode_grain_engine_into`] models.
+pub fn engine_byte_modelled(off: usize) -> bool {
+    let voices = ENGINE_VOICES..ENGINE_VOICES + VOICES * VOICE_LEN;
+    if voices.contains(&off) {
+        return voice_byte_modelled((off - ENGINE_VOICES) % VOICE_LEN);
+    }
+    let scalar = ENGINE_FIELDS.iter().any(|&(_, a, b)| (a..b).contains(&off));
+    let onsets = (ONSET_POS..ONSET_VALID + 32).contains(&off);
+    let scratch = (ENGINE_SCRATCH..ENGINE_SCRATCH + SCRATCH_LEN).contains(&off);
+    let launcher = (ENGINE_LAUNCHERS..ENGINE_LAUNCHERS + LAUNCHERS * LAUNCHER_LEN).contains(&off)
+        && LAUNCHER_FIELDS
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&((off - ENGINE_LAUNCHERS) % LAUNCHER_LEN)));
+    let filter = off
+        .checked_sub(ENGINE_DELAY_FILTER)
+        .is_some_and(|f| f < 0x29 || (0x2C..0x34).contains(&f) || (0x34..0x3C).contains(&f));
+    let tempo = (0x5FDC..0x5FDC + 4 * TEMPO_DIVISIONS).contains(&off);
+    scalar || onsets || scratch || launcher || filter || tempo
+}
+
+/// Every modelled engine field as `(name, raw bits)` (voices as `voice[k].field`), for
+/// comparisons that name the field that differs. The generator and the buffers are not
+/// included.
+pub fn grain_engine_field_bits(e: &GrainEngine) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    engine_scalar_bits(e, &mut out);
+    for (k, v) in e.voices.iter().enumerate() {
+        for (name, bits) in voice_field_bits(v) {
+            out.push((format!("voice[{k}].{name}"), bits));
+        }
+    }
+    let h = &e.onsets;
+    for i in 0..32 {
+        out.push((format!("onsets.pos[{i}]"), h.pos[i] as u32 as u64));
+        out.push((format!("onsets.age[{i}]"), h.age[i] as u64));
+        out.push((format!("onsets.time[{i}]"), h.time[i] as u64));
+        out.push((format!("onsets.valid[{i}]"), h.valid[i] as u64));
+    }
+    for (i, b) in e.scratch.iter().enumerate() {
+        out.push((format!("scratch[{i:#x}]"), *b as u64));
+    }
+    for (i, l) in e.launchers.iter().enumerate() {
+        launcher_bits(l, &format!("launcher[{i}]"), &mut out);
+    }
+    let f = &e.delay.filter;
+    for (i, s) in f.state.iter().enumerate() {
+        out.push((format!("delay.filter.state[{i}]"), *s as u32 as u64));
+    }
+    out.push((
+        "delay.filter.highpass_coef".into(),
+        f.highpass_coef as u32 as u64,
+    ));
+    out.push((
+        "delay.filter.lowpass_coef".into(),
+        f.lowpass_coef as u32 as u64,
+    ));
+    out.push(("delay.filter.bypass".into(), f.bypass as u64));
+    out.push(("delay.filter.lowpass".into(), f.lowpass.to_bits() as u64));
+    out.push(("delay.filter.highpass".into(), f.highpass.to_bits() as u64));
+    for (i, x) in e.delay.filter_out.iter().enumerate() {
+        out.push((format!("delay.filter_out[{i}]"), *x as u32 as u64));
+    }
+    for (i, t) in e.tempo_lengths.iter().enumerate() {
+        out.push((format!("tempo_lengths[{i}]"), t.to_bits() as u64));
+    }
+    out.push(("release_step".into(), e.release_step as u32 as u64));
+    out.push(("hold_clock".into(), e.hold_clock as u32 as u64));
+    out.push(("delay.fb_l".into(), e.delay.fb_l as u32 as u64));
+    out.push(("delay.fb_r".into(), e.delay.fb_r as u32 as u64));
+    out
 }

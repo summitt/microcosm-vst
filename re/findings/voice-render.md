@@ -233,7 +233,7 @@ fades (grain fade-in/out, loop cross-fade) depend on it.
 
 FUN_080BA67C rebuilds the 400-point pair with a run-time beta (`f_to_f64` of its argument); it
 has no static caller (none found in xrefs; possibly reached through a pointer). Not ported;
-Task 12 should check whether any preset reaches it.
+none of the MOSAIC callbacks reaches it (`grain-engine.md` §6.1).
 
 ## 6. Bit-crusher
 
@@ -251,8 +251,8 @@ Not modelled:
 - record positions still outside `0..0x180000` after the firmware's single wrap (possible with
   `start - offset - interval < -0x180000` or a huge `step_index`): the firmware reads memory
   beside the buffer; the port wraps again (`rem_euclid`). Captures and scenarios stay in range.
-- `RecordBuffer`'s left channel is the engine's input words 0..15 and feeds `out_l`; which
-  codec channel that is, is for Task 12 to name.
+- `RecordBuffer`'s left channel is the engine's input words 0..15 and feeds `out_l`: the
+  second codec word's channel (mc-dsp `l`, `grain-engine.md` §1).
 
 ## 8. Risks
 

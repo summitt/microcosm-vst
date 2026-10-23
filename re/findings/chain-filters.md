@@ -69,7 +69,8 @@ bypassed, high-pass setting 0 and low-pass setting 1 (`c1 = 0x00800000`, `c2 = 0
 `voice_engine.md` named three sites; the reverb candidate FUN_11A02C94 has two more instances of
 the same filter. In MOSAIC A (fixture `mosaic-a`) every block calls them in the order 0x164C,
 0x1700, 0x173C, 0x154C, 0x1588; 0x1700 and 0x173C are **bypassed** (+0x28 = 1, settings hp 0 /
-lp 1), 0x164C has hp 0.5 / lp 0.64, 0x154C hp 0.33 / lp 0.9, 0x1588 hp 0.33 / lp 0.84.
+lp 1) (0x1700: set by the common preset apply FUN_080DCE78; MOSAIC's callbacks and the engine
+never change it, only other presets' applies un-bypass it: `grain-engine.md` §6.1), 0x164C has hp 0.5 / lp 0.64, 0x154C hp 0.33 / lp 0.9, 0x1588 hp 0.33 / lp 0.84.
 
 ## 2. Band filter setters
 

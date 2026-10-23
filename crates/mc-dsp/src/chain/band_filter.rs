@@ -81,6 +81,27 @@ impl BandFilter {
         }
     }
 
+    /// One sample pair through the filter: FUN_080B8544, and the same steps inline in the grain
+    /// engine's delay FUN_11A064A2 (spec: `re/findings/grain-engine.md` §4). The arithmetic is
+    /// [`Self::process`]'s for one sample; bypassed, the pair passes unchanged. The firmware
+    /// stores the result at +0x2C/+0x30, which the caller keeps.
+    pub fn process_sample(&mut self, l: Fr32, r: Fr32) -> (Fr32, Fr32) {
+        if self.bypass {
+            return (l, r);
+        }
+        let (c1, c2) = (self.highpass_coef, self.lowpass_coef);
+        let s = &mut self.state;
+        s[0] = one_pole(s[0], l, c1);
+        s[1] = one_pole(s[1], s[0], c1);
+        s[2] = one_pole(s[2], r, c1);
+        s[3] = one_pole(s[3], s[2], c1);
+        s[4] = one_pole(s[4], sub_sat(l, s[1]), c2);
+        s[5] = one_pole(s[5], s[4], c2);
+        s[6] = one_pole(s[6], sub_sat(r, s[3]), c2);
+        s[7] = one_pole(s[7], s[6], c2);
+        (s[5], s[7])
+    }
+
     /// FUN_11A06E9A: the high-pass setting `k` (0..=1, 0 lowest).
     pub fn set_highpass(&mut self, k: f32) {
         self.highpass = k;

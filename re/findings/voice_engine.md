@@ -45,6 +45,11 @@ Per channel: `lp = onepole(onepole(x, c1), c1)`; `y = onepole(onepole(x - lp, c2
 
 ## Granular engine process — `FUN_080BA72C(engine, buf)`
 
+Specified in full in `grain-engine.md` (Task 12), which supersedes the summary below (the
+onset history is aged by the process but written by FUN_080BA4A8; the steal releases the
+oldest playing voice when the budget is exceeded; the output is engine+0x80, followed by a
+delay at engine+0x5E78 that MOSAIC switches on).
+
 * Voice count register `engine+0x18C/0x180 = 12`, active budget `DAT_080065E0` (see presets.md).
 * Picks the oldest idle voice (`voice+0x468` state, `+0x46C` age) to steal when needed (`FUN_080BA556`).
 * Smooths `engine+0x120 → +0x124` by step `+0x11C` (global gain ramp) → `FUN_080BA6F6`.

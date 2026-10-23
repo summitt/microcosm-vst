@@ -392,6 +392,10 @@ pub struct Voice {
     pub no_window: u8,
     /// Voice index 0-11 [+0x27A].
     pub index: u8,
+    /// Non-zero: the tempo resync FUN_080BF058 leaves this voice's length alone [+0x280].
+    pub tempo_free: u32,
+    /// Cleared by the engine reset; read by other presets' code (not modelled) [+0x284].
+    pub unk_284: u8,
     /// Clock at the last trigger [+0x27C].
     pub trigger_time: u32,
     /// Index into the loop cross-fade tables [+0x30C].
@@ -404,14 +408,26 @@ pub struct Voice {
     /// Start grains at onsets (== 1) [+0x32C]; how (5 = the fixed position) [+0x334].
     pub onset_follow: u8,
     pub onset_mode: u32,
+    /// Slots back from the newest onset (onset modes 0 and 4) or the random range (mode 2)
+    /// [+0x330].
+    pub onset_offset: i32,
     /// The onset slot the last grain started at [+0x338].
     pub onset_used: u32,
+    /// Set with `active` by the trigger-mode setter for modes 0 and 2 [+0x34C].
+    pub retrigger: u8,
     /// Playing (render) [+0x34D].
     pub active: u8,
     /// Random length in `len_min..=len_max` (== 1) [+0x34E, +0x350, +0x354].
     pub random_len_range: u8,
     pub len_min: i32,
     pub len_max: i32,
+    /// The voice's gain [+0x358], its level [+0x360] (0.75 x the level setting) and their
+    /// product [+0x35C], the target of the engine's per-voice output gain, which is ramped in
+    /// [+0x364] (engine process).
+    pub gain: Fr32,
+    pub gain_level: Fr32,
+    pub level: Fr32,
+    pub gain_now: Fr32,
     /// Direction requested / latched: 0 forward, 1 reverse [+0x370, +0x374].
     pub dir_req: u32,
     pub dir: u32,
@@ -447,10 +463,17 @@ pub struct Voice {
     /// Per-voice filter on [+0x4DC]; fractional rate on [+0x4DD].
     pub filter_on: u8,
     pub frac_rate: u8,
+    /// Written with `frac_rate` (1.0; not read by the engine) [+0x4E0, byte +0x4E4].
+    pub rate_init: Accum,
     /// The voice's filter [+0x4EC, 0xEC bytes; `ResonantFilter::process_voice`].
     pub filter: ResonantFilter,
     /// Rate cap (not read by the render) [+0x5B4].
     pub rate_cap: Fr32,
+    /// Cleared by the engine reset (not read by the engine) [+0x5D8].
+    pub unk_5d8: u8,
+    /// Set to 1.0 by the engine reset (inside the object at +0x288; not read by the engine)
+    /// [+0x2B0].
+    pub unk_2b0: f32,
 }
 
 /// `x * (1 - frac) + next * frac` the firmware's way: `inv` is `1 - frac` saturated, both
@@ -567,6 +590,8 @@ impl Voice {
             state: 0,
             no_window: 0,
             index,
+            tempo_free: 0,
+            unk_284: 0,
             trigger_time: 0,
             xfade_index: 0,
             fade_long: 0,
@@ -575,11 +600,17 @@ impl Voice {
             fade_short_end: 0,
             onset_follow: 0,
             onset_mode: 0,
+            onset_offset: 0,
             onset_used: 0x472,
+            retrigger: 0,
             active: 0,
             random_len_range: 0,
             len_min: 0,
             len_max: 0,
+            gain: 0,
+            gain_level: 0,
+            level: 0x7FFF_FFFF,
+            gain_now: 0,
             dir_req: 0,
             dir: 0,
             speed_req: 0,
@@ -600,8 +631,11 @@ impl Voice {
             rate_block: [0; BLOCK],
             filter_on: 0,
             frac_rate: 0,
+            rate_init: RATE_ONE,
             filter: ResonantFilter::new(),
             rate_cap: 0,
+            unk_5d8: 0,
+            unk_2b0: 0.0,
         };
         v.set_pan(CENTRE);
         v
