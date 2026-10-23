@@ -72,8 +72,60 @@ pub fn process_block(
     m: &mut Machine,
     input: &[[i32; 2]; FRAMES],
 ) -> Result<[[i32; 2]; FRAMES], EmuError> {
+    Ok(process_block_checked(m, input)?.unwrap_or([[0; 2]; FRAMES]))
+}
+
+/// [`process_block`], but `None` when the callback did not produce the block (muted or audio
+/// disabled, step 5), where [`process_block`] returns silence.
+pub fn process_block_checked(
+    m: &mut Machine,
+    input: &[[i32; 2]; FRAMES],
+) -> Result<Option<[[i32; 2]; FRAMES]>, EmuError> {
     let block = begin_block(m, input)?;
-    finish_block(m, block)
+    finish_block_checked(m, block)
+}
+
+/// Audio object the callback runs on (FUN_11a02f48's `param_1`).
+const AUDIO_OBJ: u32 = 0x0800_4780;
+/// Gain ramps the callback's gain update FUN_11a027f0 advances once per block, as (current,
+/// target) offsets in the audio object: obj+0x170 -> +0x174 and obj+0x17C -> +0x180 (the two
+/// gains a preset load fades to 0 and back up: FUN_080D7058 / FUN_080DD626 via FUN_11a01aa4 /
+/// FUN_11a01a90), and the wet gain obj+0x18C -> +0x190.
+const OBJ_RAMPS: [(u32, u32); 3] = [(0x170, 0x174), (0x17C, 0x180), (0x18C, 0x190)];
+/// Dry gain (current obj+0x1D8): while engaged (obj+0x10F5 == 1) it ramps to the Mix target
+/// obj+0x21C; otherwise it ramps to unity, unless held in true bypass (obj+0x1100 == 1).
+const DRY_GAIN: u32 = 0x1D8;
+const DRY_TARGET: u32 = 0x21C;
+const ENGAGED: u32 = 0x10F5;
+const DRY_HELD: u32 = 0x1100;
+/// Granular engine object (0x08006450): output gain current +0x120 -> target +0x124
+/// (FUN_080ba72c; FUN_080b79b0 sets the target when a preset load starts and ends).
+const ENGINE_OBJ: u32 = 0x0800_6450;
+const ENGINE_RAMP: (u32, u32) = (0x120, 0x124);
+
+/// Whether every gain ramp of the audio path has reached its target: the dry and wet gains, the
+/// two preset-load fade gains and the engine's output gain (see the constants above). After the
+/// power-up preset load (or any load) completes, the output reaches its steady level only once
+/// this holds. Re/findings/audio-io.md §5 and midi-input.md §2.
+pub fn gains_settled(m: &Machine) -> Result<bool, EmuError> {
+    let at = |obj: u32, (cur, target): (u32, u32)| -> Result<bool, EmuError> {
+        Ok(m.try_read_u32(obj + cur)? == m.try_read_u32(obj + target)?)
+    };
+    for r in OBJ_RAMPS {
+        if !at(AUDIO_OBJ, r)? {
+            return Ok(false);
+        }
+    }
+    if !at(ENGINE_OBJ, ENGINE_RAMP)? {
+        return Ok(false);
+    }
+    let dry = m.try_read_u32(AUDIO_OBJ + DRY_GAIN)? as i32;
+    let dry_settled = if m.try_read_bytes(AUDIO_OBJ + ENGAGED, 1)?[0] == 1 {
+        dry == m.try_read_u32(AUDIO_OBJ + DRY_TARGET)? as i32
+    } else {
+        dry == i32::MAX || m.try_read_u32(AUDIO_OBJ + DRY_HELD)? == 1
+    };
+    Ok(dry_settled)
 }
 
 /// Audio callback the `Audio_Process` task calls once per block (it calls FUN_11a02f48 on the
@@ -124,6 +176,14 @@ pub fn begin_block(m: &mut Machine, input: &[[i32; 2]; FRAMES]) -> Result<Block,
 /// The second half of [`process_block`]: the rest of step 3 (from wherever the callback has got
 /// to, e.g. its entry or its return address), then steps 4 and 5.
 pub fn finish_block(m: &mut Machine, block: Block) -> Result<[[i32; 2]; FRAMES], EmuError> {
+    Ok(finish_block_checked(m, block)?.unwrap_or([[0; 2]; FRAMES]))
+}
+
+/// [`finish_block`], but `None` when the callback did not produce the block.
+pub fn finish_block_checked(
+    m: &mut Machine,
+    block: Block,
+) -> Result<Option<[[i32; 2]; FRAMES]>, EmuError> {
     if block.at_callback {
         m.run_until(AUDIO_TASK_LOOP, BLOCK_BUDGET)?;
     }
@@ -133,13 +193,13 @@ pub fn finish_block(m: &mut Machine, block: Block) -> Result<[[i32; 2]; FRAMES],
     }
     let mut out = [[0; 2]; FRAMES];
     if m.try_read_bytes(RING_INDEX, 1)?[0] != (idx + 1) % SLOTS {
-        return Ok(out);
+        return Ok(None);
     }
     let bytes = m.try_read_bytes(slot((idx + SLOTS - 1) % SLOTS), SLOT_BYTES as usize)?;
     for (s, w) in out.iter_mut().flatten().zip(bytes.chunks(4)) {
         *s = i32::from_le_bytes(w.try_into().unwrap()) << CODEC_SHIFT;
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn slot(i: u8) -> u32 {

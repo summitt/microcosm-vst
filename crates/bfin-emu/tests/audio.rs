@@ -125,3 +125,43 @@ fn dry_path_is_negated_fir_of_second_input() {
     }
     assert_eq!(out[17][0] as u32, 0xc86d_6400); // centre tap 0x6F253900 / 2, negated
 }
+
+/// `process_block_checked` tells a block the callback produced (`Some`) from one it did not
+/// (`None`, silence from `process_block`): with the audio-enable byte 0x11901940 cleared the
+/// task skips the callback.
+#[test]
+fn checked_block_reports_skipped_callback() {
+    let mut m = boot();
+    let x = [[0x1000_0000; 2]; 16];
+    assert!(bfin_emu::audio::process_block_checked(&mut m, &x)
+        .unwrap()
+        .is_some());
+    m.write_bytes(0x1190_1940, &[0]);
+    assert_eq!(
+        bfin_emu::audio::process_block_checked(&mut m, &x).unwrap(),
+        None
+    );
+    assert_eq!(process_block(&mut m, &x).unwrap(), [[0; 2]; 16]);
+}
+
+/// After boot and engage the dry gain fades in (0.5 s) and the power-up load is pending, so the
+/// gains are not settled; they settle only after the load (which fades the gains down and back
+/// up) has completed, and then stay settled on silence.
+#[test]
+fn gains_settle_after_power_up_load() {
+    use bfin_emu::{audio::gains_settled, midi::preset_load_pending};
+    let mut m = boot();
+    assert!(!gains_settled(&m).unwrap());
+    let mut n = 0;
+    while preset_load_pending(&m).unwrap() || !gains_settled(&m).unwrap() {
+        process_block(&mut m, &[[0; 2]; 16]).unwrap();
+        n += 1;
+        assert!(n < 9_000, "never settled");
+    }
+    assert!(n > 5_900, "settled before the power-up load: {n}");
+    assert_eq!(bfin_emu::midi::loaded_preset(&m).unwrap(), 20);
+    for _ in 0..100 {
+        process_block(&mut m, &[[0; 2]; 16]).unwrap();
+        assert!(gains_settled(&m).unwrap());
+    }
+}
