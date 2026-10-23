@@ -49,7 +49,7 @@ pub const REVERB_SEND_SCALE: [f32; 4] = [0.21, 0.5, 0.24, 0.6];
 
 /// One step of a ramp from `x` toward `target` by `step`, saturating, never passing the target.
 #[inline]
-fn step_toward(x: Fr32, target: Fr32, step: Fr32) -> Fr32 {
+pub(crate) fn step_toward(x: Fr32, target: Fr32, step: Fr32) -> Fr32 {
     if x < target {
         add_sat(x, step).min(target)
     } else if target < x {

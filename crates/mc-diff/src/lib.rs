@@ -4,7 +4,8 @@
 //!   up;
 //! - [`capture_calls`] records real calls of a firmware function during audio blocks: its
 //!   arguments and the memory it reads and writes, before and after the call;
-//! - [`capture_section`] does the same for a stretch of inline code between two addresses;
+//! - [`capture_section`] does the same for a stretch of inline code between two addresses
+//!   ([`capture_section_with`] can also change the machine there, e.g. to inject input);
 //! - [`assert_words_eq`], [`read_i32s`] and [`region`] compare and decode what was captured;
 //! - [`decode`] holds the shared decoders from captured bytes to mc-dsp structs.
 
@@ -291,8 +292,28 @@ pub fn capture_section(
     end: u32,
     regions: impl Fn(&Machine) -> Vec<(u32, u32)>,
     blocks: usize,
+    input: impl FnMut() -> [[i32; 2]; 16],
+    max_records: usize,
+) -> anyhow::Result<Vec<SectionRecord>> {
+    capture_section_with(m, start, end, regions, blocks, input, max_records, |_| {
+        Ok(())
+    })
+}
+
+/// [`capture_section`] with a hook: each time execution reaches `start`, `at_start(m)` runs
+/// before the regions are evaluated and dumped. It may change machine state, for example to
+/// write test input into a buffer the section reads (a stage whose input is silent in the
+/// fixture).
+#[allow(clippy::too_many_arguments)]
+pub fn capture_section_with(
+    m: &mut Machine,
+    start: u32,
+    end: u32,
+    regions: impl Fn(&Machine) -> Vec<(u32, u32)>,
+    blocks: usize,
     mut input: impl FnMut() -> [[i32; 2]; 16],
     max_records: usize,
+    mut at_start: impl FnMut(&mut Machine) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<SectionRecord>> {
     ensure!(start != end, "section start and end are both {start:#010x}");
     let mut records = Vec::new();
@@ -306,6 +327,7 @@ pub fn capture_section(
                 if m.run_until_any(&[start, CALLBACK_RETURN], BLOCK_BUDGET)? == CALLBACK_RETURN {
                     break;
                 }
+                at_start(m)?;
                 let rs = regions(m);
                 let before = dump(m, &rs)?;
                 let stop = m

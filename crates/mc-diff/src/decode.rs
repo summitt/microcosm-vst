@@ -6,6 +6,7 @@ use mc_dsp::chain::band_filter::BandFilter;
 use mc_dsp::chain::envelope::{Detector, EnvelopeFollower};
 use mc_dsp::chain::gains::{Gains, Ramp, Smoother, STEP_FAST, STEP_SLOW};
 use mc_dsp::chain::input::{FirState, InputStage, FIR_LEN};
+use mc_dsp::chain::lowpass::ResonantFilter;
 
 /// Address of the first `fir_fr32` state of the input stage (the second codec word's channel);
 /// the first word's state follows at +0xA0. Each is `{h, d, p, k, l}` (5 words) followed by its
@@ -180,5 +181,52 @@ pub fn decode_gains(audio_obj: &[u8]) -> Gains {
         mute_request: flag(0x90),
         muted: flag(0x91),
         mute: word(b, 0x94),
+    }
+}
+
+/// Size of the resonant filter struct (re/findings/chain-lowpass.md §4).
+pub const RESONANT_FILTER_LEN: usize = 0xEC;
+
+/// Byte ranges of the resonant filter struct that [`decode_resonant_filter`] reads; the rest
+/// (the clock at +0x00 and the fields only the per-sample process variants use) is not modelled.
+pub const RESONANT_FILTER_FIELDS: [(usize, usize); 13] = [
+    (0x28, 0x30), // step, step_now
+    (0x34, 0x49), // q, q_copy, fb_lo, fb_hi, fb (low word + byte)
+    (0x50, 0x54), // mode
+    (0x54, 0x55), // mode_flag
+    (0x58, 0x68), // left
+    (0x70, 0x80), // right
+    (0x9D, 0x9E), // bypass
+    (0xA0, 0xA4), // resonance
+    (0xB4, 0xB8), // coef
+    (0xB8, 0xBC), // coef_set
+    (0xBC, 0xC0), // coef_target
+    (0xCC, 0xD0), // coef_level
+    (0xD4, 0xD8), // cutoff
+];
+
+/// A resonant filter (the global filter at audio obj+0x1190 or a voice's at +0x4EC,
+/// re/findings/chain-lowpass.md §4) from its 0xEC bytes.
+pub fn decode_resonant_filter(bytes: &[u8]) -> ResonantFilter {
+    let fb_hi = i64::from(bytes[0x48] as i8);
+    ResonantFilter {
+        step: word(bytes, 0x28),
+        step_now: word(bytes, 0x2C),
+        q: word(bytes, 0x34),
+        q_copy: word(bytes, 0x38),
+        fb_lo: word(bytes, 0x3C),
+        fb_hi: word(bytes, 0x40),
+        fb: (fb_hi << 32) | i64::from(word(bytes, 0x44) as u32),
+        mode: word(bytes, 0x50) as u32,
+        mode_flag: bytes[0x54],
+        left: std::array::from_fn(|i| word(bytes, 0x58 + 4 * i)),
+        right: std::array::from_fn(|i| word(bytes, 0x70 + 4 * i)),
+        bypass: bytes[0x9D] != 0,
+        resonance: float(bytes, 0xA0),
+        coef: word(bytes, 0xB4),
+        coef_set: word(bytes, 0xB8),
+        coef_target: word(bytes, 0xBC),
+        coef_level: float(bytes, 0xCC),
+        cutoff: float(bytes, 0xD4),
     }
 }
