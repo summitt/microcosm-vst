@@ -82,3 +82,12 @@ fn offset_shifts_beat() {
     c.begin_buffer(&host(120.0, 4.0), -0.01);
     assert!((c.next_block().beat - (4.0 - 0.02)).abs() < 1e-12);
 }
+
+#[test]
+fn playing_without_position_reports_not_playing() {
+    let mut c = TransportClock::new();
+    c.begin_buffer(&HostTransport { tempo: Some(100.0), beat: None, playing: true }, 0.0);
+    assert!(!c.next_block().playing);
+    c.begin_buffer(&HostTransport { tempo: None, beat: Some(f64::NAN), playing: true }, 0.0);
+    assert!(!c.next_block().playing);
+}

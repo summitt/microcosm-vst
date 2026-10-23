@@ -41,7 +41,7 @@ impl TransportClock {
         if let Some(t) = host.tempo.filter(|t| t.is_finite() && *t > 0.0) {
             self.tempo = t;
         }
-        self.playing = host.playing;
+        self.playing = host.playing && host.beat.is_some_and(f64::is_finite);
         if let (true, Some(b)) = (host.playing, host.beat.filter(|b| b.is_finite())) {
             let anchored = b + next_block_offset_s * self.tempo / 60.0;
             if !self.anchored || (anchored - self.beat).abs() > JUMP_TOLERANCE_BEATS {
