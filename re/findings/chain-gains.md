@@ -268,6 +268,6 @@ fixed emulator.
 ## 10. Open points
 
 1. The relay fade value (+0x10FC) has no reader in the main process; who uses it is not known.
-2. FUN_11A0253C (reverb resize) is not readable in the Ghidra export; Task 9.
+2. FUN_11A0253C (reverb resize) is not readable in the Ghidra export; read from the instructions in `chain-reverb.md` §2.4 (Task 9).
 3. The 0x080F… loops ending in a conditional move (§8) were not examined.
 4. The trails bypass variant and the relay sequencing (§6) are for Task 15 / a later plan.

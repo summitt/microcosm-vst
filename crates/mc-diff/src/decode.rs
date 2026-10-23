@@ -8,6 +8,9 @@ use mc_dsp::chain::gains::{Gains, Ramp, Smoother, STEP_FAST, STEP_SLOW};
 use mc_dsp::chain::input::{FirState, InputStage, FIR_LEN};
 use mc_dsp::chain::lowpass::ResonantFilter;
 use mc_dsp::chain::pitch_mod::{PitchMod, DELAY_LEN};
+use mc_dsp::chain::reverb::{
+    Allpass, Diffuser, Fades, Reverb, ALLPASS_LEN, DIFFUSER_DELAYS, DIFFUSER_LEN,
+};
 
 /// Address of the first `fir_fr32` state of the input stage (the second codec word's channel);
 /// the first word's state follows at +0xA0. Each is `{h, d, p, k, l}` (5 words) followed by its
@@ -293,4 +296,152 @@ pub fn decode_pitch_mod(bytes: &[u8], delay: &[u8]) -> PitchMod {
         }
     }
     p
+}
+
+/// Audio-object bytes [`decode_reverb`] needs: up to the end of the last long all-pass
+/// (obj+0x1AD4 + 0x11C).
+pub const REVERB_OBJ_LEN: usize = 0x1BF0;
+/// Bytes of the reverb's delay memory from `*(audio obj+0x1118)`: the long all-passes' rings
+/// (0x40000 per instance: left, then right at +0x20000, 0x8000 words each), the global pitch
+/// modulation's line (+0x140000, not the reverb's), the reverb's pitch modulation (+0x141000)
+/// and the diffusers' lines (+0x142000 + 0x1000·i: left, then right at +0x800).
+pub const REVERB_LINES_LEN: usize = 0x14_5000;
+/// Offsets in the delay memory.
+pub const REVERB_PITCH_MOD_LINE: usize = 0x14_1000;
+const ALLPASS_LINE_STRIDE: usize = 0x4_0000;
+const ALLPASS_RIGHT: usize = 0x2_0000;
+const DIFFUSER_LINE: usize = 0x14_2000;
+/// Audio-object offsets of the reverb's parts.
+pub const REVERB_PITCH_MOD: usize = 0x42C;
+pub const REVERB_DIFFUSERS: usize = 0x620;
+pub const REVERB_DIFFUSER_LEN: usize = 0x48;
+pub const REVERB_FILTERS: [usize; 2] = [0x154C, 0x1588];
+pub const REVERB_ALLPASSES: usize = 0x1780;
+pub const REVERB_ALLPASS_LEN: usize = 0x11C;
+pub const REVERB_TANK: usize = 0xD4C;
+/// The reverb's output buffer (obj+0xBCC, left then right; written by every block, not state).
+pub const REVERB_OUT: usize = 0xBCC;
+
+/// Audio-object byte ranges [`decode_reverb`] reads (the rest of the reverb's structs is not
+/// modelled).
+pub fn reverb_fields() -> Vec<(usize, usize)> {
+    let mut f = vec![
+        (0x3C, 0x50),                      // fades
+        (0xAC, 0xAD),                      // mode_set
+        (0x229, 0x22B),                    // fading_out, fade_in_pending
+        (0x230, 0x231),                    // faded_in
+        (REVERB_TANK, REVERB_TANK + 0x80), // tank
+    ];
+    f.extend(
+        PITCH_MOD_FIELDS
+            .iter()
+            .map(|&(a, b)| (REVERB_PITCH_MOD + a, REVERB_PITCH_MOD + b)),
+    );
+    for i in 0..3 {
+        let d = REVERB_DIFFUSERS + i * REVERB_DIFFUSER_LEN;
+        f.extend([(d, d + 4), (d + 8, d + 0x1C), (d + 0x44, d + 0x48)]);
+    }
+    for o in REVERB_FILTERS {
+        f.extend([(o, o + 0x29), (o + 0x34, o + 0x3C)]);
+    }
+    for i in 0..4 {
+        let a = REVERB_ALLPASSES + i * REVERB_ALLPASS_LEN;
+        f.extend([
+            (a + 0x90, a + 0x91),
+            (a + 0xB0, a + 0xB4),
+            (a + 0xD4, a + 0xD8),
+            (a + 0xEC, a + 0xF0),
+            (a + 0xFC, a + 0x104),
+            (a + 0x108, a + 0x110),
+            (a + 0x114, a + 0x11C),
+        ]);
+    }
+    f
+}
+
+/// The reverb (re/findings/chain-reverb.md §3) from `audio_obj`, the audio object's bytes from
+/// 0x08004780 (at least [`REVERB_OBJ_LEN`]), `lines`, the [`REVERB_LINES_LEN`] bytes of delay
+/// memory from `*(obj+0x1118)`, and `allpass_back`, the 8 bytes at 0x119032B4. Panics if a flag
+/// byte is not 0 or 1 or a diffuser's delay is not the constructor's.
+pub fn decode_reverb(audio_obj: &[u8], lines: &[u8], allpass_back: &[u8]) -> Reverb {
+    let b = audio_obj;
+    let flag = |off: usize| match b[off] {
+        0 => false,
+        1 => true,
+        v => panic!("reverb: byte obj+{off:#x} is {v}, not a flag"),
+    };
+    let ring =
+        |at: usize, n: usize| -> Vec<i32> { (0..n).map(|i| word(lines, at + 4 * i)).collect() };
+    let p = REVERB_PITCH_MOD;
+    let pitch_mod = decode_pitch_mod(
+        &b[p..p + PITCH_MOD_LEN],
+        &lines[REVERB_PITCH_MOD_LINE..REVERB_PITCH_MOD_LINE + PITCH_MOD_DELAY_LEN],
+    );
+    let diffusers = std::array::from_fn(|i| {
+        let o = REVERB_DIFFUSERS + i * REVERB_DIFFUSER_LEN;
+        let mut d = Diffuser::new(word(b, o + 8));
+        assert_eq!(d.delay, DIFFUSER_DELAYS[i], "reverb: diffuser {i} delay");
+        d.write = word(b, o);
+        d.forward = [word(b, o + 0xC), word(b, o + 0x10)];
+        d.back = [word(b, o + 0x14), word(b, o + 0x18)];
+        d.gain = word(b, o + 0x44);
+        let at = DIFFUSER_LINE + i * 0x1000;
+        for (c, line) in d.line.iter_mut().enumerate() {
+            line.copy_from_slice(&ring(at + c * 4 * DIFFUSER_LEN, DIFFUSER_LEN));
+        }
+        d
+    });
+    let allpasses = std::array::from_fn(|i| {
+        let o = REVERB_ALLPASSES + i * REVERB_ALLPASS_LEN;
+        let mut a = Allpass::new();
+        a.flag = b[o + 0x90];
+        a.gain = word(b, o + 0xB0);
+        a.resize_step = word(b, o + 0xD4);
+        a.resize_change = word(b, o + 0xEC);
+        a.delay = [word(b, o + 0xFC), word(b, o + 0x100)];
+        a.next_delay = [word(b, o + 0x108), word(b, o + 0x10C)];
+        a.write = word(b, o + 0x114);
+        a.xfade = word(b, o + 0x118);
+        let at = i * ALLPASS_LINE_STRIDE;
+        for (c, line) in a.line.iter_mut().enumerate() {
+            line.copy_from_slice(&ring(at + c * ALLPASS_RIGHT, ALLPASS_LEN));
+        }
+        a
+    });
+    Reverb {
+        tank: [words16(b, REVERB_TANK), words16(b, REVERB_TANK + 0x40)],
+        pitch_mod,
+        filters: REVERB_FILTERS.map(|o| decode_band_filter(&b[o..o + BAND_FILTER_LEN])),
+        diffusers,
+        allpasses,
+        allpass_back: [word(allpass_back, 0), word(allpass_back, 4)],
+        fades: Fades {
+            input: float(b, 0x3C),
+            output: float(b, 0x40),
+            send: float(b, 0x44),
+            diffusion: float(b, 0x48),
+            tone: float(b, 0x4C),
+        },
+        mode_set: flag(0xAC),
+        fading_out: flag(0x229),
+        fade_in_pending: flag(0x22A),
+        faded_in: flag(0x230),
+    }
+}
+
+/// Byte ranges of the delay memory (offsets from `*(obj+0x1118)`) that [`decode_reverb`]
+/// reads.
+pub fn reverb_line_fields() -> Vec<(usize, usize)> {
+    let mut f = Vec::new();
+    for i in 0..4 {
+        let at = i * ALLPASS_LINE_STRIDE;
+        f.push((at, at + 4 * ALLPASS_LEN));
+        f.push((at + ALLPASS_RIGHT, at + ALLPASS_RIGHT + 4 * ALLPASS_LEN));
+    }
+    f.push((
+        REVERB_PITCH_MOD_LINE,
+        REVERB_PITCH_MOD_LINE + PITCH_MOD_DELAY_LEN,
+    ));
+    f.push((DIFFUSER_LINE, DIFFUSER_LINE + 3 * 0x1000));
+    f
 }

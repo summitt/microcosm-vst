@@ -7,3 +7,4 @@ pub mod gains;
 pub mod input;
 pub mod lowpass;
 pub mod pitch_mod;
+pub mod reverb;
