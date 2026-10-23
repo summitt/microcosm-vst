@@ -55,6 +55,10 @@ Per channel: `lp = onepole(onepole(x, c1), c1)`; `y = onepole(onepole(x - lp, c2
 
 ## Voice (0x748 bytes) — partial field map (question 3)
 
+The trigger's fields, the random generator and the window shapes are specified in full in
+`voice-trigger.md` (Task 10), which supersedes this table where they differ (speed mode 3 is
+half speed, rate 0.5; +0x0FC/+0x100 are the window phase increment and phase).
+
 Sources: setters in `engine_accessors.txt`, trigger `FUN_080B8C68` (`voice_render_080b8c68.c`),
 render `FUN_080B93DC` (`voice_render_080b93dc.c`). Offsets relative to the voice base.
 

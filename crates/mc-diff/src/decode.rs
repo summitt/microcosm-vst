@@ -11,6 +11,7 @@ use mc_dsp::chain::pitch_mod::{PitchMod, DELAY_LEN};
 use mc_dsp::chain::reverb::{
     Allpass, Diffuser, Fades, Reverb, ALLPASS_LEN, DIFFUSER_DELAYS, DIFFUSER_LEN,
 };
+use mc_dsp::voice::{OnsetHistory, Rng, Voice};
 
 /// Address of the first `fir_fr32` state of the input stage (the second codec word's channel);
 /// the first word's state follows at +0xA0. Each is `{h, d, p, k, l}` (5 words) followed by its
@@ -444,4 +445,161 @@ pub fn reverb_line_fields() -> Vec<(usize, usize)> {
     ));
     f.push((DIFFUSER_LINE, DIFFUSER_LINE + 3 * 0x1000));
     f
+}
+
+/// Size of a grain voice (re/findings/voice-trigger.md §3).
+pub const VOICE_LEN: usize = 0x748;
+
+/// One modelled voice field: `w` a 32-bit word, `f` a float, `b` a byte, `a` a 9.31
+/// accumulator (word plus sign-extended byte at +4).
+macro_rules! voice_layout {
+    ($($off:literal $kind:ident $name:ident),* $(,)?) => {
+        /// A grain voice (re/findings/voice-trigger.md §3) from its 0x748 bytes. Bytes outside
+        /// [`VOICE_FIELDS`] are not modelled.
+        pub fn decode_voice(bytes: &[u8]) -> Voice {
+            let mut v = Voice::new(0);
+            $( v.$name = voice_layout!(@get $kind bytes $off); )*
+            v
+        }
+
+        /// `(name, start, end)` of every voice field [`decode_voice`] reads.
+        pub const VOICE_FIELDS: &[(&str, usize, usize)] = &[
+            $( (stringify!($name), $off, $off + voice_layout!(@size $kind)) ),*
+        ];
+
+        /// Every modelled voice field as `(name, raw bits)` (floats by their bit patterns), for
+        /// comparisons that name the field that differs.
+        pub fn voice_field_bits(v: &Voice) -> Vec<(&'static str, u64)> {
+            vec![ $( (stringify!($name), voice_layout!(@bits $kind v.$name)) ),* ]
+        }
+    };
+    (@get w $b:ident $off:literal) => { word($b, $off) as _ };
+    (@get f $b:ident $off:literal) => { float($b, $off) };
+    (@get b $b:ident $off:literal) => { $b[$off] };
+    (@get a $b:ident $off:literal) => {
+        (word($b, $off) as u32 as i64) | (($b[$off + 4] as i8 as i64) << 32)
+    };
+    (@size w) => { 4 };
+    (@size f) => { 4 };
+    (@size b) => { 1 };
+    (@size a) => { 5 };
+    (@bits w $v:expr) => { $v as u32 as u64 };
+    (@bits f $v:expr) => { $v.to_bits() as u64 };
+    (@bits b $v:expr) => { $v as u64 };
+    (@bits a $v:expr) => { $v as u64 };
+}
+
+voice_layout! {
+    0x000 w dir_step,
+    0x004 w speed_step,
+    0x008 w start_offset,
+    0x024 w hold_len,
+    0x048 w pan_mode,
+    0x05C w env,
+    0x0F8 w read_start,
+    0x0FC w phase_inc,
+    0x100 w phase,
+    0x128 w pan_centred,
+    0x12C f pan,
+    0x130 w gain_l,
+    0x134 w gain_r,
+    0x138 w len,
+    0x13C w frac_pos_copy,
+    0x140 w unk_140,
+    0x148 w len_frac,
+    0x154 a frac_pos,
+    0x178 w crush_count,
+    0x17C f len_f,
+    0x184 w len_req,
+    0x188 w half_len,
+    0x190 w sync_div,
+    0x194 w sync_div_min,
+    0x198 w sync_div_max,
+    0x19C w start_copy,
+    0x1A4 w start,
+    0x1A8 w fixed_start,
+    0x1AC w fixed_time,
+    0x1B0 w step_index,
+    0x1C0 w unk_1c0,
+    0x1C8 w interval,
+    0x1CC w interval_max,
+    0x1D0 w clock_div,
+    0x1D4 w clock_mult,
+    0x1D8 w interval_mode,
+    0x1DC b hold,
+    0x1DD b hold_req,
+    0x1E0 w hold_pos,
+    0x1E4 w hold_count,
+    0x1E8 w hold_start,
+    0x1EC b random_lag,
+    0x1ED b lag,
+    0x1EE b lag_req,
+    0x1F0 w repeat_count,
+    0x1F8 b random_len,
+    0x1F9 b sync_len,
+    0x204 w trigger_mode,
+    0x274 w state,
+    0x278 b no_window,
+    0x27A b index,
+    0x27C w trigger_time,
+    0x310 w fade_long,
+    0x314 w fade_long_end,
+    0x318 w fade_short,
+    0x31C w fade_short_end,
+    0x32C b onset_follow,
+    0x334 w onset_mode,
+    0x338 w onset_used,
+    0x34D b active,
+    0x34E b random_len_range,
+    0x350 w len_min,
+    0x354 w len_max,
+    0x370 w dir_req,
+    0x374 w dir,
+    0x37C w speed_req,
+    0x380 w speed,
+    0x390 f phase_f,
+    0x398 b started,
+    0x39C w grain_samples,
+    0x424 w window,
+    0x428 w window_req,
+    0x434 b releasing,
+    0x435 b onset_hit,
+    0x438 w onset_slot,
+    0x43C w onset_time,
+    0x450 a rate,
+    0x4DC b filter_on,
+    0x4DD b frac_rate,
+    0x5B4 w rate_cap,
+}
+
+/// The random generator's state block (0x080FA710..0x080FA79C).
+pub const RNG_STATE: u32 = 0x080F_A710;
+pub const RNG_STATE_LEN: usize = 0x8C;
+
+/// The random generator (re/findings/voice-trigger.md §1) from its 0x8C state bytes at
+/// [`RNG_STATE`]: seed, last draw, the 32-entry table and the ready byte (+0x88).
+pub fn decode_rng(bytes: &[u8]) -> Rng {
+    Rng {
+        seed: word(bytes, 0) as u32,
+        last: word(bytes, 4) as u32,
+        table: std::array::from_fn(|i| word(bytes, 8 + 4 * i) as u32),
+        ready: bytes[0x88] != 0,
+    }
+}
+
+/// Engine offsets of the onset history (re/findings/voice-trigger.md §3).
+pub const ONSET_POS: usize = 0x595C;
+pub const ONSET_AGE: usize = 0x59DC;
+pub const ONSET_TIME: usize = 0x5A5C;
+pub const ONSET_VALID: usize = 0x5ADC;
+
+/// The engine's onset history from the engine's bytes (from 0x08006450, at least up to
+/// +0x5AFC).
+pub fn decode_onset_history(engine: &[u8]) -> OnsetHistory {
+    OnsetHistory {
+        pos: std::array::from_fn(|i| word(engine, ONSET_POS + 4 * i)),
+        age: std::array::from_fn(|i| word(engine, ONSET_AGE + 4 * i) as u32),
+        time: std::array::from_fn(|i| word(engine, ONSET_TIME + 4 * i) as u32),
+        valid: std::array::from_fn(|i| engine[ONSET_VALID + i]),
+    }
 }

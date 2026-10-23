@@ -9,6 +9,7 @@ pub mod fixed;
 pub mod placeholder;
 pub mod presets;
 pub mod rom;
+pub mod voice;
 
 pub use controls::{
     looper_speed_ratio, ControlState, FadeShape, HoldStyle, LoopOrder, ReverbMode, Subdivision,
