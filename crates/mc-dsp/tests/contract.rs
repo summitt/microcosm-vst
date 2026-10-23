@@ -84,8 +84,7 @@ fn dry_engine_passes_through() {
         *f = [i as f32 * 0.01, -(i as f32) * 0.01];
     }
     let orig = io;
-    let mut c = ControlState::default();
-    c.looper_on = true;
+    let mut c = ControlState { looper_on: true, ..Default::default() };
     let ctx = BlockContext { tempo_bpm: 120.0, beat: 0.0, playing: true, jumped: false };
     e.process_block(&mut io, &ctx, &c, Actions::empty());
     assert_eq!(io, orig);
@@ -106,4 +105,16 @@ fn control_state_defaults_and_serde_roundtrip() {
     let j = serde_json::to_string(&d).unwrap();
     let back: ControlState = serde_json::from_str(&j).unwrap();
     assert_eq!(d, back);
+}
+
+#[test]
+fn control_state_missing_fields_take_defaults() {
+    let c: mc_dsp::ControlState = serde_json::from_str(r#"{"mix":0.1,"unknown":true}"#).unwrap();
+    assert_eq!(c.mix, 0.1);
+    assert_eq!(c.filter, mc_dsp::ControlState::default().filter);
+    // Enum serde names are stable.
+    let j = serde_json::to_value(mc_dsp::ControlState::default()).unwrap();
+    assert_eq!(j["subdivision"], "Tap");
+    assert_eq!(j["reverb_mode"], "BrightRoom");
+    assert_eq!(j["hold_style"], "Toggle");
 }

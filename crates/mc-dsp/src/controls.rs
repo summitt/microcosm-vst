@@ -54,7 +54,10 @@ pub enum LoopOrder { RecPlayDub, RecDubPlay }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HoldStyle { Toggle, Momentary }
 
+/// Serialised in saved user presets. Missing fields take their default (older saves) and
+/// unknown fields are ignored (newer saves); enum variant names are part of the format.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ControlState {
     // knobs
     pub activity: f32,

@@ -419,3 +419,30 @@ fn reset_drops_waiting_save_and_busy_lock_retries() {
     s.step(&knobs(44, 0.5), NONE, &store);
     assert!(store.lock().unwrap().slots[0].is_none());
 }
+
+#[test]
+fn user_presets_forward_compatible_slots() {
+    let mut p = UserPresets::default();
+    p.slots[0] = Some(preset(21, 0.3));
+    p.slots[1] = Some(preset(5, 0.7));
+    let mut json: serde_json::Value = serde_json::to_value(&p).unwrap();
+    // An older save without a field, and a newer one with an extra unknown field.
+    json["slots"][0]["controls"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hold_style");
+    json["slots"][1]["controls"]["future_knob"] = serde_json::json!(0.25);
+    json["slots"][1]["future_meta"] = serde_json::json!("x");
+    let back = UserPresets::from_json(&json.to_string());
+    let s0 = back.slots[0].expect("slot missing a field still loads");
+    assert_eq!(s0.effect_preset, PresetId(21));
+    assert_eq!(s0.controls.mix, 0.3);
+    assert_eq!(s0.controls.hold_style, ControlState::default().hold_style);
+    let s1 = back.slots[1].expect("slot with an unknown field still loads");
+    assert_eq!((s1.effect_preset, s1.controls.mix), (PresetId(5), 0.7));
+    // A slot with only some knobs keeps them and defaults the rest.
+    let partial = r#"{"slots":[{"effect_preset":7,"controls":{"mix":0.9}}],"version":1}"#;
+    let s = UserPresets::from_json(partial).slots[0].expect("partial slot");
+    assert_eq!((s.effect_preset, s.controls.mix), (PresetId(7), 0.9));
+    assert_eq!(s.controls.filter, ControlState::default().filter);
+}

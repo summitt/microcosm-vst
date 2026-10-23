@@ -24,11 +24,23 @@ pub struct PresetOps {
 }
 
 /// A saved user preset: the factory effect that was active plus the control values.
+/// Missing fields take their default and unknown fields are ignored, so older and newer
+/// saves still load.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserPreset {
     /// Factory preset (< 44) that was active when copied.
     pub effect_preset: PresetId,
     pub controls: ControlState,
+}
+
+impl Default for UserPreset {
+    fn default() -> Self {
+        Self {
+            effect_preset: PresetId::DEFAULT,
+            controls: ControlState::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
