@@ -542,3 +542,36 @@ fn noise_block_is_24_bit_and_deterministic() {
 fn assert_words_eq_names_call_and_index() {
     mc_diff::assert_words_eq("x", 3, &[1, 2, 3], &[1, 2, 4]);
 }
+
+// ---- the emulator's 32-bit fractional multiply -------------------------------------------
+
+/// `fixed::mul_fr_t` against the emulator executing the firmware's own multiply instructions in
+/// place (one step from each, operands set in registers): a `(T)` multiply in the band filter
+/// and a default-mode one in FUN_11a08f54.
+#[test]
+fn mul_fr_t_matches_emulator_mult32() {
+    use mc_dsp::fixed::mul_fr_t;
+    // (address, expected disassembly, destination, left, right)
+    let sites: [(u32, &str, u8, u8, u8); 2] = [
+        (0x11A0_6D8C, "R0 = R7 * R0 (T)", 0, 7, 0),
+        (0x11A0_9A24, "R1 = R1 * R3", 1, 1, 3),
+    ];
+    let mut m = machine();
+    let mut rng = Rng(12);
+    for (addr, text, dst, l, r) in sites {
+        assert_eq!(m.disasm(addr).unwrap().0, text);
+        for i in 0..VECTORS {
+            let (a, b) = if i == 0 {
+                (i32::MIN, i32::MIN)
+            } else {
+                (rng.fr32(), rng.fr32())
+            };
+            m.set_reg(Reg::R(l), a as u32);
+            m.set_reg(Reg::R(r), b as u32);
+            m.set_pc(addr);
+            m.step().unwrap();
+            let got = m.reg(Reg::R(dst)) as i32;
+            assert_eq!(got, mul_fr_t(a, b), "{text} vector {i}: {a:#x} * {b:#x}");
+        }
+    }
+}

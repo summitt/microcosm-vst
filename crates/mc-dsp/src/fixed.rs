@@ -17,10 +17,24 @@ pub fn sub_sat(a: Fr32, b: Fr32) -> Fr32 {
     a.saturating_sub(b)
 }
 
-/// Fractional multiply `(a * b) >> 31`, truncated (rounded toward minus infinity), as the
-/// Blackfin+ 32-bit multiply `R0 = R1 * R2 (T)` that the firmware's L1 audio code uses almost
-/// exclusively (191 of 210 32-bit multiplies in 0x11A0xxxx, e.g. the band filter FUN_11a06d34).
-/// The only product that overflows, `-1 * -1`, saturates to `0x7FFFFFFF` (PRM).
+/// The Blackfin+ 32-bit fractional multiply as the emulator executes it (the accuracy
+/// reference, Ruling R6): `(a * b) >> 31` with an arithmetic shift (rounded toward minus
+/// infinity), keeping the low 32 bits. **Ports use this one** for every firmware
+/// `Rd = Rs * Rt`, `(T)` and `(M,T)` multiply: the emulator's SLEIGH (bfin_plus.sinc, Mult32)
+/// gives all three the same semantics. The firmware's L1 audio code uses `(T)` for 191 of its
+/// 210 32-bit multiplies (e.g. the band filter FUN_11a06d34), the default form for 14.
+///
+/// It differs from the hardware (PRM) at two points, recorded as an open emulator-vs-hardware
+/// risk in re/findings/emulator-selfcheck.md §5: `-1 * -1` wraps to `0x80000000` (hardware
+/// saturates, see [`mul_fr`]), and the default form truncates (hardware presumably rounds).
+#[inline]
+pub fn mul_fr_t(a: Fr32, b: Fr32) -> Fr32 {
+    ((a as i64 * b as i64) >> 31) as i32
+}
+
+/// The PRM's `(T)` fractional multiply: [`mul_fr_t`], except that the only overflowing product,
+/// `-1 * -1`, saturates to `0x7FFFFFFF`. Not for ports (they must match the emulator, which
+/// wraps there: use [`mul_fr_t`]); kept as the hardware reference for that corner.
 #[inline]
 pub fn mul_fr(a: Fr32, b: Fr32) -> Fr32 {
     let p = (a as i64 * b as i64) >> 31;
@@ -79,6 +93,23 @@ mod tests {
         assert_eq!(mul_fr(-3, HALF), -2, "-1.5 LSB truncates to -2");
         assert_eq!(mul_fr(MIN, 1), -1);
         assert_eq!(mul_fr(MIN, -1), 1);
+    }
+
+    #[test]
+    fn mul_fr_t_truncates_and_wraps_like_the_emulator() {
+        assert_eq!(
+            mul_fr_t(MIN, MIN),
+            MIN,
+            "-1 * -1 wraps (emulator), unlike mul_fr"
+        );
+        assert_eq!(mul_fr_t(MAX, MAX), 0x7FFF_FFFE);
+        assert_eq!(mul_fr_t(MIN, MAX), -MAX);
+        assert_eq!(mul_fr_t(HALF, HALF), 0x2000_0000);
+        assert_eq!(mul_fr_t(1, 1), 0);
+        assert_eq!(mul_fr_t(-1, 1), -1);
+        assert_eq!(mul_fr_t(3, HALF), 1);
+        assert_eq!(mul_fr_t(-3, HALF), -2);
+        assert_eq!(mul_fr_t(MIN, -1), 1);
     }
 
     #[test]

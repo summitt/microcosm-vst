@@ -257,3 +257,18 @@ That is about 45 s per case in release: pre-roll, 1 056 blocks and Ghidra start-
   stop address as the script's third argument.
 - Both sides share every HLE contract. A wrong contract, such as the CONFIDENCE-low choices in
   rom-routines.md, is invisible here by construction.
+- **Open emulator-vs-hardware risk: the 32-bit fractional multiply (Plan 3 Ruling R6).** The
+  SLEIGH `Dreg = Dreg * Dreg` (`crates/bfin-emu/sleigh/bfin_plus.sinc:138`, Mult32: "Saturation
+  corner cases are not modelled") gives the default, `(T)` and `(M,T)` forms the same semantics:
+  the sign-extended 64-bit product, arithmetic shift right by 31, low 32 bits. Two corners
+  presumably differ from the hardware (PRM):
+  - `-1 * -1` (`0x80000000 * 0x80000000`) wraps to `0x80000000`; the hardware saturates to
+    `0x7FFFFFFF`;
+  - the default form (no option; 14 sites in the firmware, all in L1 code such as FUN_11a08f54)
+    truncates; the hardware presumably rounds.
+  The Ghidra p-code side uses the same spec, so the self-check cannot see this. The emulator is
+  the accuracy reference, so mc-dsp ports reproduce it with `fixed::mul_fr_t` (proven against
+  the emulator executing the firmware's own instructions at 0x11A06D8C `(T)` and 0x11A09A24
+  (default) by `mul_fr_t_matches_emulator_mult32` in `crates/mc-diff/tests/rom.rs`);
+  `fixed::mul_fr` keeps the PRM's saturating corner for reference only. Resolving the risk
+  needs hardware or the PRM's Mult32 rounding table.
