@@ -396,6 +396,17 @@ fn float_math_matches_hle() {
     }
 }
 
+/// `rom::POW_A1` / `POW_A2`, derived in mc-dsp by truncating `2^(-k/16)`, are the tables the
+/// firmware powf reads (0x11B00590, 18 words; 0x11B005D8, words 0..9).
+#[test]
+fn powf_tables_match_firmware() {
+    let m = machine();
+    let a1: Vec<u32> = get(&m, 0x11B0_0590, 18).iter().map(|&w| w as u32).collect();
+    let a2: Vec<u32> = get(&m, 0x11B0_05D8, 9).iter().map(|&w| w as u32).collect();
+    assert_eq!(a1, rom::POW_A1, "A1");
+    assert_eq!(a2, rom::POW_A2, "A2");
+}
+
 /// The firmware's own powf (FUN_11a00ebc, Cody & Waite on the ROM's soft-float routines)
 /// against `rom::powf`: random `(x, y)` pairs and edge values, the one-pole coefficient uses
 /// (`powf(0.5, 1/t)` of the detector setters, `powf(0.5, 8 (1 - k))` of the band-filter

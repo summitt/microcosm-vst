@@ -252,42 +252,70 @@ pub fn modff(x: f32) -> (f32, f32) {
 
 // ---- powf ---------------------------------------------------------------------------------
 
-/// Cody & Waite's table `A1` for [`powf`]: `A1[i] ≈ 2^(-(i-1)/16)` for `i` in 1..=17 as binary32
-/// (bit patterns; not all are the nearest float, so they are kept as given). `A1[0]` is unused.
-const POW_A1: [u32; 18] = [
-    0x0000_0000,
-    0x3F80_0000,
-    0x3F75_257D,
-    0x3F6A_C0C6,
-    0x3F60_CCDE,
-    0x3F57_44FC,
-    0x3F4E_248C,
-    0x3F45_672A,
-    0x3F3D_08A3,
-    0x3F35_04F3,
-    0x3F2D_583E,
-    0x3F25_FED6,
-    0x3F1E_F532,
-    0x3F18_37F0,
-    0x3F11_C3D3,
-    0x3F0B_95C1,
-    0x3F05_AAC3,
-    0x3F00_0000,
-];
+/// Fixed-point scale of the table derivation: values are `u128` multiples of 2^-63.
+const POW_SCALE: u32 = 63;
 
-/// Cody & Waite's table `A2` for [`powf`]: `A2[j]` ≈ the correction `2^(-(2j-1)/16) - A1[2j]`
-/// for `j` in 1..=8 (bit patterns). `A2[0]` is unused.
-const POW_A2: [u32; 9] = [
-    0x0000_0000,
-    0x31A9_2436,
-    0x336C_2A94,
-    0x31A8_FC24,
-    0x331F_580C,
-    0x336A_42A1,
-    0x32C1_2342,
-    0x32E7_5623,
-    0x32CF_9890,
-];
+/// `2^(-k/16)` for `k` in 0..=16, as a multiple of 2^-63 rounded down: `2^-k` (exact) through
+/// four integer square roots, each rounded down. The result is below the exact value by less
+/// than 2^-62, far less than any table entry's distance to a binary32 boundary (the closest,
+/// `A2[3]`, is about 2^-56 from one; re/findings/chain-filters.md §4).
+const fn pow2_neg_sixteenths(k: u32) -> u128 {
+    let mut x: u128 = 1 << (POW_SCALE - k);
+    let mut n = 0;
+    while n < 4 {
+        x = (x << POW_SCALE).isqrt();
+        n += 1;
+    }
+    x
+}
+
+/// A positive multiple of 2^-63 truncated (rounded toward zero) to binary32 bits; 0 gives 0.
+const fn truncate_to_f32_bits(x: u128) -> u32 {
+    if x == 0 {
+        return 0;
+    }
+    let top = 127 - x.leading_zeros(); // x in [2^top, 2^(top+1))
+    let mant = if top >= 23 {
+        x >> (top - 23)
+    } else {
+        x << (23 - top)
+    };
+    let exp = top + 127 - POW_SCALE;
+    (exp << 23) | (mant as u32 & 0x007F_FFFF)
+}
+
+/// Binary32 bits of a normal positive float as a multiple of 2^-63 (exact).
+const fn f32_bits_to_scaled(b: u32) -> u128 {
+    let mant = ((b & 0x007F_FFFF) | 0x0080_0000) as u128;
+    let shift = ((b >> 23) as i32) - 127 - 23 + POW_SCALE as i32;
+    mant << shift
+}
+
+/// Cody & Waite's table `A1` for [`powf`]: `A1[i] = 2^(-(i-1)/16)` truncated to binary32, for
+/// `i` in 1..=17 (bit patterns). `A1[0]` is unused (0).
+pub const POW_A1: [u32; 18] = {
+    let mut t = [0; 18];
+    let mut i = 1;
+    while i < 18 {
+        t[i] = truncate_to_f32_bits(pow2_neg_sixteenths(i as u32 - 1));
+        i += 1;
+    }
+    t
+};
+
+/// Cody & Waite's table `A2` for [`powf`]: `A2[j] = 2^(-(2j-1)/16) - A1[2j]` (the part of the
+/// odd entries that `A1` misses) truncated to binary32, for `j` in 1..=8 (bit patterns).
+/// `A2[0]` is unused (0).
+pub const POW_A2: [u32; 9] = {
+    let mut t = [0; 9];
+    let mut j = 1;
+    while j < 9 {
+        let exact = pow2_neg_sixteenths(2 * j as u32 - 1);
+        t[j] = truncate_to_f32_bits(exact - f32_bits_to_scaled(POW_A1[2 * j]));
+        j += 1;
+    }
+    t
+};
 
 const F32_INF_BITS: u32 = 0x7F80_0000;
 
@@ -516,6 +544,31 @@ mod tests {
         assert_eq!(powf(7.0, 0.0), 1.0);
         // 0.5^inf is 2^-127, not 0.
         assert_eq!(powf(0.5, f32::INFINITY).to_bits(), 0x0040_0000);
+    }
+
+    /// The derived `A1` against an independent derivation in binary64 (whose error is far
+    /// below the entries' distance to a binary32 boundary), and `A2` against its definition:
+    /// `A1[2j] + A2[j]` is within one `A2` ulp below `2^(-(2j-1)/16)` in binary64.
+    #[test]
+    fn powf_tables_are_the_truncated_powers_of_two() {
+        let trunc64 = |v: f64| {
+            let b = v.to_bits();
+            ((((b >> 52) & 0x7FF) as u32 + 127 - 1023) << 23) | ((b >> 29) as u32 & 0x7F_FFFF)
+        };
+        for (i, &a1) in POW_A1.iter().enumerate().skip(1) {
+            let k = i as i32 - 1;
+            let v = 0.5f64.powi(k / 16) * 2f64.powf(-((k % 16) as f64) / 16.0);
+            assert_eq!(a1, trunc64(v), "A1[{i}]");
+        }
+        assert_eq!((POW_A1[1], POW_A1[17]), (0x3F80_0000, 0x3F00_0000));
+        for j in 1..9 {
+            let exact = 2f64.powf(-((2 * j - 1) as f64) / 16.0);
+            let a1 = f32::from_bits(POW_A1[2 * j]) as f64;
+            let a2 = f32::from_bits(POW_A2[j]) as f64;
+            let ulp = f32::from_bits(POW_A2[j] + 1) as f64 - a2;
+            let rest = exact - a1;
+            assert!(a2 <= rest + 1e-16 && rest - a2 < ulp + 1e-16, "A2[{j}]");
+        }
     }
 
     #[test]

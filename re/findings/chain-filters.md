@@ -218,9 +218,25 @@ Waite's POWER algorithm in binary32. `rom::powf` reproduces it operation by oper
    0x3D635837, 0x3E75FDF0, 0x3F317218 (≈ ln2^k/k!), `z = z·A1[pp+1] + A1[pp+1]`, then the
    exponent field of `z` gets `+ mp` (mod 256, ADX) and the sign of step 1.
 
-Tables at 0x11B00590 (`A1[0..18]`, `A1[i] ≈ 2^(−(i−1)/16)`; some entries are one ulp off the
-nearest float, so they are kept as given) and 0x11B005D8 (`A2[1..9]`, the corrections of
-`A1[2j]`). Every comparison uses the ROM's `f_ge` (≥) / `f_lt` (<) or the inline bit tests the
+Tables at 0x11B00590 (`A1[0..18]`) and 0x11B005D8 (`A2[0..9]`; word 9 onwards is other data).
+They are Cody & Waite's construction, which the port derives instead of copying:
+
+- `A1[i] = trunc32(2^(−(i−1)/16))` for `i` in 1..=17 (`A1[0] = 0`, unused), where `trunc32`
+  rounds toward zero to binary32 (so some entries are one ulp below the nearest float);
+- `A2[j] = trunc32(2^(−(2j−1)/16) − A1[2j])` for `j` in 1..=8 (`A2[0] = 0`, unused): the part of
+  the odd sixteenth powers that `A1[2j]` misses.
+
+Verified at 60-digit precision (task review) and by the port: `rom::POW_A1` / `POW_A2` are
+`const` tables computed in integer arithmetic (`2^−k` scaled by 2^63, four `isqrt`s rounded down,
+then truncation of the exact `u128` to binary32). The computed values lie below the exact ones by
+less than 2^−62; every entry's exact value is at least 0.027 binary32 ulp (A2[3], about 2^−56
+absolute) above its truncation boundary, so the truncations are the exact ones. Binary64 is not
+precise enough for `A2` (A2[3]'s margin is below half a binary64 ulp of 2^(−5/16)). Tests:
+`rom::tests::powf_tables_are_the_truncated_powers_of_two` (A1 against a binary64 derivation, A2
+against its definition) and `mc-diff` `powf_tables_match_firmware` (both tables equal the
+firmware's memory).
+
+Every comparison uses the ROM's `f_ge` (≥) / `f_lt` (<) or the inline bit tests the
 firmware uses; every operation keeps the firmware's operand order.
 
 ## 5. Proof
