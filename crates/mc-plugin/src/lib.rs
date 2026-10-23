@@ -108,7 +108,7 @@ impl Plugin for Microcosm {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        editor::create(self.params.clone())
+        editor::create(self.params.clone(), self.shared.clone())
     }
 
     fn initialize(

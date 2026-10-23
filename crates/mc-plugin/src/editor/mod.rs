@@ -2,10 +2,14 @@
 //! boxes, empty info strip); knobs and interactive parts come later and use `layout`/`theme`.
 
 pub mod assets;
+pub mod format;
+pub mod knob;
 pub mod layout;
 pub mod theme;
 
+use crate::gestures::Shift;
 use crate::params::MicrocosmParams;
+use crate::shared::Shared;
 use layout::Control;
 use mc_dsp::{Category, Effect};
 use nih_plug::prelude::Editor;
@@ -13,23 +17,42 @@ use nih_plug_egui::egui::{
     self, epaint::Vertex, Align2, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
 };
 use nih_plug_egui::{create_egui_editor, EguiState};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub fn default_state() -> Arc<EguiState> {
     EguiState::from_size(theme::WINDOW_W as u32, theme::WINDOW_H as u32)
 }
 
-pub fn create(params: Arc<MicrocosmParams>) -> Option<Box<dyn Editor>> {
+struct Ui {
+    logos: Option<assets::Logos>,
+    knobs: knob::Knobs,
+    shift: Shift,
+    /// Dev-only: `MC_UI_FORCE_SHIFT=1` shows the Shift layer without holding a key (screenshots).
+    force_shift: bool,
+}
+
+pub fn create(params: Arc<MicrocosmParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
+    use nih_plug::prelude::Params;
+    let state = Ui {
+        logos: None,
+        knobs: knob::Knobs::new(params.param_map()),
+        shift: Shift::default(),
+        force_shift: std::env::var_os("MC_UI_FORCE_SHIFT").is_some_and(|v| v == "1"),
+    };
     create_egui_editor(
         params.editor_state.clone(),
-        None::<assets::Logos>,
-        |ctx, logos| *logos = assets::Logos::load(ctx),
-        |ctx, _setter, logos| {
+        state,
+        |ctx, st| st.logos = assets::Logos::load(ctx),
+        move |ctx, setter, st| {
+            let _keep_params_alive = &params;
+            let shift = st.shift.active(ctx.input(|i| i.modifiers.shift) || st.force_shift);
+            let overridden = shared.status.overridden.load(Ordering::Relaxed);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(theme::PANEL_TOP))
                 .show(ctx, |ui| {
-                    let painter = ui.painter();
-                    paint_frame(painter, logos.as_ref());
+                    paint_frame(ui.painter(), st.logos.as_ref());
+                    st.knobs.show(ui, setter, shift, overridden);
                 });
         },
     )
