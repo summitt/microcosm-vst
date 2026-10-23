@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bfin-emu"]
+members = ["crates/bfin-emu", "crates/mc-ref"]
 
 [workspace.package]
 edition = "2021"

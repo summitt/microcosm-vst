@@ -10,6 +10,7 @@ mod call;
 mod error;
 mod loader;
 mod machine;
+pub mod midi;
 pub mod mmr;
 mod reg;
 pub mod rom;

@@ -8,12 +8,8 @@ fn elf() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../re/build/mc_app.elf")
 }
 
-/// MIDI dispatcher FUN_080DE076(status, channel, data1, data2), the function the UART MIDI parser
-/// calls for a complete message (re/findings/controls.md). Channel 0 = the omni setting the
-/// firmware boots with (0x0800D108 == 0).
-fn cc(m: &mut Machine, num: u32, val: u32) {
-    m.call(0x080d_e076, &[0xb0, 0, num, val], 10_000_000)
-        .unwrap();
+fn cc(m: &mut Machine, num: u8, val: u8) {
+    bfin_emu::midi::cc(m, num, val).unwrap();
 }
 
 /// The post-boot firmware is bypassed (true-bypass relay, DSP output muted) with Mix at its
