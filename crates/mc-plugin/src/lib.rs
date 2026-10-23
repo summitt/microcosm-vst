@@ -89,8 +89,8 @@ impl Microcosm {
 
 impl Plugin for Microcosm {
     const NAME: &'static str = "Microcosm";
-    const VENDOR: &'static str = "Hologram";
-    const URL: &'static str = "https://www.hologramelectronics.com";
+    const VENDOR: &'static str = "Panic Signals";
+    const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 

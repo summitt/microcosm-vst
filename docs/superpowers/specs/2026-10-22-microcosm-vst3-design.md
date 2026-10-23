@@ -103,7 +103,7 @@ error for deterministic paths; otherwise level/spectral error under a threshold,
 
 * **Personal use only — never shared or distributed.** No signing/notarization, no installer, native-arch
   build only; GPLv3 (nih-plug's VST3 bindings) is fine. **Full Hologram / Microcosm branding** (user's decision, personal use): the plugin is named
-  "Microcosm" (vendor "Hologram") and the UI reproduces the pedal's names, logos, colours and panel graphics.
+  "Microcosm" (vendor "Panic Signals" — user's decision 2026-10-23; originally "Hologram") and the UI reproduces the pedal's names, logos, colours and panel graphics.
   Artwork may be taken from the user's copy of the manual or redrawn; it stays in this personal build.
 * **Lock to the DAW transport, not just tempo.** Effect rhythms (ARP, SEQ, PATTERN, STRUM, delay taps,
   subdivision grid) are phase-aligned to the host's beat position; looper Quantize snaps to host beats.

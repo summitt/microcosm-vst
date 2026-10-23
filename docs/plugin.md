@@ -31,7 +31,7 @@ rm -rf ~/Library/Audio/Plug-Ins/VST3/Microcosm.vst3
 
 ## What works now
 
-- VST3 effect "Microcosm" by Hologram, stereo in/out, with the egui pedal-face editor. The input is summed to mono, (L+R)/2, like the pedal: stereo width collapses and hard-panned material comes through 6 dB down.
+- VST3 effect "Microcosm" by Panic Signals, stereo in/out, with the egui pedal-face editor. The input is summed to mono, (L+R)/2, like the pedal: stereo width collapses and hard-panned material comes through 6 dB down.
 - All pedal parameters exposed for host automation, plus the 60-position preset selector and user presets (saved with the host session).
 - Host tempo drives effect timing (strip shows "(host)" while playing, "(free)" when the transport is stopped).
 - The engine runs at 48 kHz in 16-sample blocks; the host adapter resamples for other rates and handles odd buffer sizes.
@@ -47,7 +47,7 @@ Parameter IDs are permanent. See the parameter table in
 
 ## Acceptance checklist (Ableton Live 11)
 
-1. Rescan plugins; "Microcosm" by Hologram appears under audio effects.
+1. Rescan plugins; "Microcosm" by Panic Signals appears under audio effects.
 2. Insert it on a track; the pedal face opens and the strip shows the Live tempo with "(host)".
 3. Change Live's tempo; the strip follows.
 4. Stop the transport; the strip shows "(free)".

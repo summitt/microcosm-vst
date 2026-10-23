@@ -7,7 +7,7 @@ const PARAM_COUNT: usize = 40;
 #[test]
 fn plugin_metadata() {
     assert_eq!(Microcosm::NAME, "Microcosm");
-    assert_eq!(Microcosm::VENDOR, "Hologram");
+    assert_eq!(Microcosm::VENDOR, "Panic Signals");
     assert_eq!(Microcosm::VST3_CLASS_ID, *b"HologramMcosmV01");
     assert_eq!(Microcosm::default().params().param_map().len(), PARAM_COUNT);
 }
