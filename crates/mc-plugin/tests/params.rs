@@ -1,7 +1,7 @@
 use mc_dsp::{looper_speed_ratio, Actions, ControlState, PresetId, ReverbMode, Subdivision};
 use mc_plugin::params::{looper_speed_knob, MicrocosmParams, TriggerEdges, TriggerLevels};
 use mc_plugin::user_presets::{
-    ControlResolver, PresetClipboard, PresetOps, UserPreset, UserPresets,
+    ControlResolver, PresetClipboard, PresetOps, PresetSession, UserPreset, UserPresets,
 };
 use nih_plug::prelude::*;
 
@@ -326,4 +326,96 @@ fn looper_speed_text_entry_sets_matching_ratio() {
         looper_speed_ratio(params.looper_speed.preview_plain(n), stepped),
         2.0
     );
+}
+
+fn knobs(preset: u8, mix: f32) -> ControlState {
+    ControlState {
+        mix,
+        preset: PresetId(preset),
+        ..ControlState::default()
+    }
+}
+
+const COPY: PresetOps = PresetOps {
+    copy: true,
+    save: false,
+};
+const SAVE: PresetOps = PresetOps {
+    copy: false,
+    save: true,
+};
+const NONE: PresetOps = PresetOps {
+    copy: false,
+    save: false,
+};
+
+#[test]
+fn save_switches_engine_to_saved_effect() {
+    // Copy on factory 3, select user slot 45 holding effect 10, save: engine runs effect 3.
+    let mut store = UserPresets::default();
+    store.slots[1] = Some(preset(10, 0.9));
+    let store = std::sync::Mutex::new(store);
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(3, 0.2), COPY, &store);
+    assert_eq!(s.step(&knobs(45, 0.5), NONE, &store).preset, PresetId(10));
+    let c = s.step(&knobs(45, 0.5), SAVE, &store);
+    assert_eq!(c.preset, PresetId(3));
+    assert_eq!(c.mix, 0.2);
+    assert_eq!(s.active_effect(), PresetId(3));
+    assert_eq!(s.step(&knobs(45, 0.5), NONE, &store).preset, PresetId(3));
+}
+
+#[test]
+fn save_into_empty_slot_after_moving_runs_copied_effect() {
+    let store = std::sync::Mutex::new(UserPresets::default());
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(3, 0.2), COPY, &store);
+    s.step(&knobs(7, 0.5), NONE, &store);
+    // Empty user slot keeps the previous factory effect.
+    assert_eq!(s.step(&knobs(46, 0.5), NONE, &store).preset, PresetId(7));
+    let c = s.step(&knobs(46, 0.5), SAVE, &store);
+    assert_eq!((c.preset, c.mix), (PresetId(3), 0.2));
+}
+
+#[test]
+fn reset_keeps_knob_overrides_but_force_reload_restores_saved() {
+    let mut store = UserPresets::default();
+    store.slots[0] = Some(preset(10, 0.9));
+    let store = std::sync::Mutex::new(store);
+    let mut s = PresetSession::new(PresetId(0));
+    assert_eq!(s.step(&knobs(44, 0.5), NONE, &store).mix, 0.9);
+    // Moving the knob takes over.
+    assert_eq!(s.step(&knobs(44, 0.6), NONE, &store).mix, 0.6);
+    s.reset();
+    assert_eq!(s.step(&knobs(44, 0.6), NONE, &store).mix, 0.6);
+    // Re-initialisation (state recall) loads the slot afresh.
+    s.force_reload();
+    assert_eq!(s.step(&knobs(44, 0.6), NONE, &store).mix, 0.9);
+}
+
+#[test]
+fn reset_drops_waiting_save_and_busy_lock_retries() {
+    let store = std::sync::Mutex::new(UserPresets::default());
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(3, 0.2), COPY, &store);
+    s.step(&knobs(44, 0.5), NONE, &store);
+    {
+        let _held = store.lock().unwrap();
+        s.step(&knobs(44, 0.5), SAVE, &store);
+    }
+    // Lock was busy: the save retries on the next buffer.
+    assert_eq!(s.step(&knobs(44, 0.5), NONE, &store).preset, PresetId(3));
+    assert!(store.lock().unwrap().slots[0].is_some());
+
+    let store = std::sync::Mutex::new(UserPresets::default());
+    let mut s = PresetSession::new(PresetId(3));
+    s.step(&knobs(3, 0.2), COPY, &store);
+    s.step(&knobs(44, 0.5), NONE, &store);
+    {
+        let _held = store.lock().unwrap();
+        s.step(&knobs(44, 0.5), SAVE, &store);
+    }
+    s.reset();
+    s.step(&knobs(44, 0.5), NONE, &store);
+    assert!(store.lock().unwrap().slots[0].is_none());
 }

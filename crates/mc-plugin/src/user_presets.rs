@@ -14,6 +14,7 @@
 
 use mc_dsp::{ControlState, PresetId, FACTORY_COUNT, USER_SLOTS};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 /// Edge requests produced by the copy/save trigger params.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -269,5 +270,121 @@ impl ControlResolver {
             // The engine always receives the factory effect of the loaded user preset.
             preset: s.preset,
         }
+    }
+}
+
+/// Non-blocking lock of the user presets; `None` means "busy, retry next buffer". A poisoned
+/// lock is recovered (the data is plain values).
+fn try_lock(presets: &Mutex<UserPresets>) -> Option<MutexGuard<'_, UserPresets>> {
+    match presets.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Audio-thread user-preset state: which preset is loaded, the resolver, the clipboard and
+/// a save waiting for the lock. Real-time safe: only `Mutex::try_lock`, retried next buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct PresetSession {
+    resolver: ControlResolver,
+    clipboard: PresetClipboard,
+    /// Preset-param value whose load has been applied; `None` forces a (re)load.
+    applied: Option<PresetId>,
+    /// Factory effect the engine runs (the effect of the loaded user preset, if any).
+    active_effect: PresetId,
+    save_pending: bool,
+}
+
+impl PresetSession {
+    pub fn new(effect: PresetId) -> Self {
+        Self {
+            resolver: ControlResolver::default(),
+            clipboard: PresetClipboard::default(),
+            applied: None,
+            active_effect: effect,
+            save_pending: false,
+        }
+    }
+
+    /// After (re)initialisation, e.g. a state recall: load the selected preset afresh.
+    pub fn force_reload(&mut self) {
+        self.applied = None;
+        self.save_pending = false;
+    }
+
+    /// On a host reset: drop a waiting save but keep the loaded preset and the knob
+    /// overrides (hosts reset on every processing restart).
+    pub fn reset(&mut self) {
+        self.save_pending = false;
+    }
+
+    pub fn active_effect(&self) -> PresetId {
+        self.active_effect
+    }
+
+    pub fn overridden_mask(&self) -> u32 {
+        self.resolver.overridden_mask()
+    }
+
+    pub fn copy_pending(&self) -> bool {
+        self.clipboard.has_pending()
+    }
+
+    fn load_slot(&mut self, id: PresetId, presets: &UserPresets, knobs: &ControlState) {
+        match presets.saved_controls(id) {
+            Some(saved) => {
+                self.resolver.load(&saved, knobs);
+                self.active_effect = saved.preset;
+            }
+            // Empty slot: keep running the previous factory effect.
+            None => self.resolver.clear(),
+        }
+    }
+
+    fn resolve(&mut self, knobs: &ControlState) -> ControlState {
+        let mut c = self.resolver.resolve(knobs);
+        c.preset = self.active_effect;
+        c
+    }
+
+    /// One buffer: apply a preset change, resolve the controls, then copy/save. The returned
+    /// controls always carry a factory `preset`.
+    pub fn step(
+        &mut self,
+        knobs: &ControlState,
+        ops: PresetOps,
+        presets: &Mutex<UserPresets>,
+    ) -> ControlState {
+        self.save_pending |= ops.save;
+        let selected = knobs.preset;
+        if self.applied != Some(selected) {
+            if selected.is_user() {
+                if let Some(p) = try_lock(presets) {
+                    self.load_slot(selected, &p, knobs);
+                    self.applied = Some(selected);
+                }
+            } else {
+                self.resolver.clear();
+                self.active_effect = selected;
+                self.applied = Some(selected);
+            }
+        }
+
+        let mut controls = self.resolve(knobs);
+        if ops.copy {
+            self.clipboard.copy(self.active_effect, &controls);
+        }
+        if self.save_pending {
+            if let Some(mut p) = try_lock(presets) {
+                if self.clipboard.save(selected, &mut p) {
+                    // The slot now holds the copied preset (possibly another effect): load it.
+                    self.load_slot(selected, &p, knobs);
+                    controls = self.resolve(knobs);
+                }
+                self.save_pending = false;
+            }
+        }
+        controls
     }
 }
