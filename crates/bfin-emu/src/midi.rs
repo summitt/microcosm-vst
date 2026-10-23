@@ -71,3 +71,20 @@ pub fn cc(m: &mut Machine, num: u8, val: u8) -> Result<(), EmuError> {
 pub fn pc(m: &mut Machine, program: u8) -> Result<(), EmuError> {
     send(m, &[0xC0, program & 0x7F])
 }
+
+/// Application object (`&DAT_0800cdbc`): app+0x335 = preset load pending (FUN_080D7058 sets it,
+/// FUN_080DD626 clears it), app+0x310 = descriptor index of the loaded preset.
+const APP: u32 = 0x0800_CDBC;
+const APP_LOAD_PENDING: u32 = APP + 0x335;
+const APP_PRESET: u32 = APP + 0x310;
+
+/// Whether a preset load requested by a Program Change (or the power-up load of preset 20) is
+/// still waiting for the control tick to perform it (re/findings/midi-input.md §2).
+pub fn preset_load_pending(m: &Machine) -> Result<bool, EmuError> {
+    Ok(m.try_read_bytes(APP_LOAD_PENDING, 1)?[0] != 0)
+}
+
+/// Index (= MIDI program number) of the preset whose descriptor is selected.
+pub fn loaded_preset(m: &Machine) -> Result<u8, EmuError> {
+    Ok(m.try_read_bytes(APP_PRESET, 1)?[0])
+}

@@ -75,6 +75,30 @@ mod tests {
         assert_eq!(f32_to_q31(f32::NAN), 0);
     }
 
+    /// A mono file feeds the same sample to both channels of every frame (the firmware's mono
+    /// input mode uses only the second word, so the CLI's dry-path tests cannot see this).
+    #[test]
+    fn mono_is_duplicated_to_both_channels() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mono.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&p, spec).unwrap();
+        for v in [0i16, 16_384, -32_768, 123] {
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+        let f = read_stereo(&p).unwrap();
+        assert_eq!(
+            f,
+            [[0.0, 0.0], [0.5, 0.5], [-1.0, -1.0], [123.0 / 32_768.0; 2]]
+        );
+    }
+
     #[test]
     fn q31_roundtrip() {
         assert_eq!(q31_to_f32(f32_to_q31(0.25)), 0.25);

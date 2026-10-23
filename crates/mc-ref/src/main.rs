@@ -24,10 +24,13 @@ enum Cmd {
     /// output is only the dry signal, fading in over the first 0.5 s, and no effect is heard
     /// (with --no-engage the pedal stays bypassed and the output is silent).
     /// To hear an effect, select a preset and set Mix and the knobs with --midi, e.g.
-    /// --midi "cc:9=127,cc:6=64,cc:11=64,pc:20". The power-up preset (program 20, MOSAIC A)
-    /// loads ~2 s after power-up and a Program Change sent before then is applied at that
-    /// point; later Program Changes take ~0.25 s. MIDI events take effect at 16-sample block
-    /// granularity.
+    /// --midi "cc:9=127,cc:6=64,cc:11=64,pc:20". The firmware loads a power-up preset
+    /// (program 20, MOSAIC A) ~2 s after power-up and a Program Change sent before then is
+    /// loaded at that point; so when --midi has a pc event, mc-ref first runs silent pre-roll
+    /// (not written to the output, length printed to stderr) with the events at time 0 already
+    /// sent, until that load has completed: the input then starts with the requested preset
+    /// loaded (--no-preroll disables this). Later Program Changes take ~0.25 s. MIDI events take
+    /// effect at 16-sample block granularity.
     #[command(verbatim_doc_comment)]
     Render {
         /// Firmware ELF.
@@ -48,6 +51,10 @@ enum Cmd {
         /// Do not send CC 102 = 127 (engage) at start; the firmware boots bypassed.
         #[arg(long)]
         no_engage: bool,
+        /// With a pc event, do not run the silent pre-roll that lets the power-up preset load
+        /// finish before the input starts (the PC then loads ~2 s into the output).
+        #[arg(long)]
+        no_preroll: bool,
     },
 }
 
@@ -60,8 +67,23 @@ fn main() -> Result<()> {
             tail_secs,
             midi,
             no_engage,
-        } => render(elf, input, out, tail_secs, midi, no_engage),
+            no_preroll,
+        } => render(elf, input, out, tail_secs, midi, no_engage, no_preroll),
     }
+}
+
+/// Longest pre-roll: the power-up load completes ~96 000 samples (6 000 blocks) after boot.
+const MAX_PREROLL_BLOCKS: usize = 9_000;
+
+/// Runs silent blocks until no preset load is pending; returns how many ran.
+fn preroll(m: &mut bfin_emu::Machine) -> Result<usize> {
+    for n in 0..MAX_PREROLL_BLOCKS {
+        if !bfin_emu::midi::preset_load_pending(m)? {
+            return Ok(n);
+        }
+        process_block(m, &[[0; 2]; BLOCK])?;
+    }
+    bail!("preset load still pending after {MAX_PREROLL_BLOCKS} pre-roll blocks")
 }
 
 fn render(
@@ -71,6 +93,7 @@ fn render(
     tail_secs: f32,
     midi: Option<String>,
     no_engage: bool,
+    no_preroll: bool,
 ) -> Result<()> {
     let events = mc_ref::midi::parse(midi.as_deref().unwrap_or(""))?;
     if !tail_secs.is_finite() || tail_secs < 0.0 {
@@ -86,6 +109,21 @@ fn render(
     let mut m = bfin_emu::boot::boot(&elf)?;
     if !no_engage {
         bfin_emu::midi::cc(&mut m, 102, 127)?;
+    }
+    let has_pc = events.iter().any(|e| e.bytes[0] & 0xF0 == 0xC0);
+    if has_pc && !no_preroll {
+        // The events at the start go in first, so a PC there becomes the target of the
+        // firmware's pending power-up load and is loaded when the pre-roll ends.
+        while let Some((_, bytes)) = timed.next_if(|(b, _)| *b == 0) {
+            bfin_emu::midi::send(&mut m, &bytes)?;
+        }
+        let blocks = preroll(&mut m)?;
+        eprintln!(
+            "pre-roll: {blocks} silent blocks ({:.3} s, not in the output) until the power-up \
+             preset load completed; preset {} loaded",
+            (blocks * BLOCK) as f64 / f64::from(SAMPLE_RATE),
+            bfin_emu::midi::loaded_preset(&m)?
+        );
     }
 
     let start = Instant::now();

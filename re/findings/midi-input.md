@@ -209,11 +209,31 @@ prefixed with `@<seconds>:`. The default is `@0:`.
 
 **Channel.** Everything is sent on MIDI channel 1 (status 0xB0/0xC0) through `midi::send`.
 
+**Pre-roll (review fix 1).** When the list has a `pc` event, mc-ref does the following unless
+`--no-preroll` is given:
+1. After boot and engage, it sends the events scheduled for block 0. A PC among them replaces the
+   target of the pending power-up load (§2 step 2).
+2. It runs silent pre-roll blocks until `midi::preset_load_pending` (app+0x335) clears. These
+   blocks are not written to the output. There is at most 9 000 blocks; beyond that it is an
+   error.
+3. It prints `pre-roll: N silent blocks (… s …); preset P loaded` to stderr, where P comes from
+   `midi::loaded_preset`, i.e. app+0x310.
+4. Only then does input sample 0 go in, so the requested preset is already loaded at output
+   sample 0.
+
+The pre-roll is deterministic: about 5 910 blocks (1.97 s) after boot when engaged. It deviates
+from "apply the @0 PC right after pre-roll" on purpose: a PC sent after the power-up load would
+start a fresh load of about 0.25 s, so the preset would not be in place at output sample 0.
+
+Tests:
+- `preset_render_is_audible`: stderr says preset 20 loaded, and the output is wet, stereo audio.
+- `no_preroll_disables_preroll`.
+
 `mc-ref render --help` describes the power-up state:
 - without `--midi`, the output is the dry signal, fading in over the first 0.5 s;
 - with `--no-engage`, the output is silent;
-- an effect needs `cc:9=…` (Mix towards wet), knob CCs, and a `pc`, which loads at about 2 s if
-  sent at the start.
+- an effect needs `cc:9=…` (Mix towards wet), knob CCs, and a `pc`. With the pre-roll, the preset
+  is already loaded when the input starts.
 
 ## 5. Wet path: first evidence
 

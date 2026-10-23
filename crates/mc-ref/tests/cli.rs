@@ -127,6 +127,7 @@ fn help_explains_power_up_state() {
     let help = String::from_utf8_lossy(&r.stdout);
     assert!(help.contains("Power-up state"), "{help}");
     assert!(help.contains("--midi"));
+    assert!(help.contains("--no-preroll") && help.contains("pre-roll"));
 }
 
 /// Two renders of an audible input are byte-identical.
@@ -160,22 +161,48 @@ fn saturation() {
     assert!(peak > 0.9, "peak {peak}");
 }
 
-/// A preset render: fully wet, knobs at mid, program 20 (MOSAIC A, manual PC #21) requested at
-/// the start and loaded ~2 s in (the power-up load). The effect's output is audible and stereo
-/// (the dry path is identical on both channels).
+/// A preset render: fully wet, knobs at mid, program 20 (MOSAIC A, manual PC #21). The
+/// automatic pre-roll lets the firmware's power-up load (which takes the PC sent at time 0)
+/// finish before the input starts, so the preset is loaded at output sample 0; MOSAIC A then
+/// records for ~0.5 s and plays. The effect's output is audible and stereo (the dry path is
+/// identical on both channels).
 #[test]
 fn preset_render_is_audible() {
     let d = tempfile::tempdir().unwrap();
     let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
-    write_wav(&i, 48_000, 1, &plucks(3.25, 0.5));
+    write_wav(&i, 48_000, 1, &plucks(1.25, 0.5));
     let midi = "cc:9=127,cc:6=64,cc:7=64,cc:8=64,cc:10=64,cc:11=64,cc:12=64,pc:20";
     let r = render(&i, &o, &["--midi", midi, "--tail-secs", "0.25"]);
-    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success(), "{err}");
+    // loaded before the first output sample
+    assert!(
+        err.contains("pre-roll: ") && err.contains("preset 20 loaded"),
+        "{err}"
+    );
     let s = read_wav(&o).1;
-    let last: Vec<&[f32]> = s.chunks(2).skip(2 * 48_000 + 24_000).collect();
+    assert_eq!(s.len(), 2 * 72_000);
+    let last: Vec<&[f32]> = s.chunks(2).skip(36_000).collect();
     let energy: f32 = last.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum();
     assert!(energy > 1.0, "energy {energy}");
     assert!(last.iter().any(|f| f[0] != f[1]), "not stereo");
+}
+
+/// `--no-preroll` keeps the firmware's timing: no pre-roll, so the PC is still waiting for the
+/// power-up load when the input starts.
+#[test]
+fn no_preroll_disables_preroll() {
+    let d = tempfile::tempdir().unwrap();
+    let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
+    write_wav(&i, 48_000, 1, &plucks(0.1, 0.5));
+    let r = render(
+        &i,
+        &o,
+        &["--midi", "pc:20", "--tail-secs", "0", "--no-preroll"],
+    );
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success(), "{err}");
+    assert!(!err.contains("pre-roll"), "{err}");
 }
 
 /// Run in release: `cargo test --release -p mc-ref -- --ignored`
