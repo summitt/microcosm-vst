@@ -295,6 +295,41 @@ fn mac0_and_mul0_results() {
     assert_eq!(m.reg(Reg::R(0)), 0xfffe_0001);
 }
 
+/// Dsp32Mult with P = 1 (Blackfin+ 32 x 32 -> 64-bit product into a register pair), which Ghidra
+/// does not decode: `R3:2 = R0 * R6 (IS,NS)` is the firmware's divide-by-10000 idiom (0x11A025A6,
+/// R6 = 0x68DB8BAD) and `R1:0 = R0 * R3 (IU,NS)` multiplies magnitudes (0x11A083A8).
+#[test]
+fn mult64_register_pair() {
+    let mut m = Machine::load_elf(elf()).unwrap();
+    assert_eq!(
+        m.disasm(0x11a0_25a6).unwrap().0,
+        "R3 : R2 = R0 * R6 (IS,NS)"
+    );
+    assert_eq!(
+        m.disasm(0x11a0_83a8).unwrap().0,
+        "R1 : R0 = R0 * R3 (IU,NS)"
+    );
+    const BASE: u32 = 0x0800_4000;
+    for (x, q) in [
+        (123_456_789i32, 12_345i32),
+        (-123_456_789, -12_345),
+        (8_388_352, 838),
+    ] {
+        m.set_reg(Reg::R(0), x as u32);
+        m.set_reg(Reg::R(6), 0x68db_8bad);
+        run_words(&mut m, BASE, &[0xc279, 0x2086], BASE + 4);
+        let p = (m.reg(Reg::R(3)) as u64) << 32 | m.reg(Reg::R(2)) as u64;
+        assert_eq!(p as i64, x as i64 * 0x68db_8bad);
+        // the firmware's quotient: (R3 >>> 12) - (R0 >>> 31)
+        assert_eq!((m.reg(Reg::R(3)) as i32 >> 12) - (x >> 31), q);
+    }
+    m.set_reg(Reg::R(0), 0x8000_0000);
+    m.set_reg(Reg::R(3), 0xffff_ffff);
+    run_words(&mut m, BASE + 0x1000, &[0xc2f9, 0x2003], BASE + 0x1004);
+    let p = (m.reg(Reg::R(1)) as u64) << 32 | m.reg(Reg::R(0)) as u64;
+    assert_eq!(p, 0x8000_0000u64 * 0xffff_ffff);
+}
+
 /// Every instruction Ghidra disassembled in the firmware decodes in the emulator with the same
 /// text, up to formatting (hex padding, `(R7:0x4)` vs `(R7:4)`, `[P1 ++ P1]` vs `[P1]`).
 #[test]

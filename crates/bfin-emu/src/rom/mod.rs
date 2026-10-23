@@ -50,10 +50,14 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0402_1CC8, "f_to_f64", float::f_to_f64),
     (0x0401_CFB8, "sinf", float::sinf),
     (0x0401_ADEC, "modff", float::modff),
+    (0x0401_75A4, "floorf", float::floorf),
+    (0x0401_D7E0, "sqrtf", float::sqrtf),
+    (0x0401_5188, "cosf", float::cosf),
     // integer division
     (0x0402_058C, "i_div", int::i_div),
     (0x0402_0610, "u_div", int::u_div),
     (0x0402_279C, "i_mod", int::i_mod),
+    (0x0402_287C, "u_mod", int::u_mod),
     (0x0402_0A70, "divmod", int::divmod),
     (0x0402_0B84, "udivmod", int::udivmod),
     (0x0402_0B22, "divmod64", int::divmod64),
@@ -69,8 +73,11 @@ pub const ROUTINES: &[(u32, &str, RomFn)] = &[
     (0x0401_EB70, "vecsmlt_fr32", fract::vecsmlt),
     (0x0401_EC90, "vecvadd_fr32", fract::vecvadd),
     (0x0401_8634, "gen_window", fract::gen_window),
+    (0x0401_730C, "fir_fr32", fract::fir_fr32),
+    (0x0401_ACFC, "mean_fr32", fract::mean_fr32),
     // 9.31 accum
     (0x0402_0E98, "accum_div", fract::accum_div),
+    (0x0402_2680, "accum_mul", fract::accum_mul),
 ];
 
 /// Hooks every routine in [`ROUTINES`].

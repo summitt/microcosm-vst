@@ -79,7 +79,7 @@ render `FUN_080B93DC` (`voice_render_080b93dc.c`). Offsets relative to the voice
 | +0x37C | **requested speed mode** (set per voice by `FUN_080BB31A(engine, i, mode)`), latched into `+0x380` at grain start |
 | +0x374 / +0x370 | direction (0 fwd, 1 rev) latched from `+0x370` |
 | +0x380 | **speed mode**: 0 = 1×, 1 = 2×, 2 = 4×, 3 = 1× alt, 4 = fractional (40-bit rate at `+0x450/+0x454`, `FUN_080B8068`) |
-| +0x424 / +0x428 | **window / envelope shape** (latched from `+0x428`): 0 flat, 1 decay `1-φ`, 2 triangle, 3 rise `φ`, 4 sqrt curve, 10 trapezoid (×8 slopes, thresholds `DAT_11903350/54`) |
+| +0x424 / +0x428 | **window / envelope shape** (latched from `+0x428`): 0 flat, 1 decay `1-φ`, 2 triangle, 3 rise `φ`, 4 sine window (`sin_fr32`, not sqrt), 10 trapezoid (×8 slopes, thresholds `DAT_11903350/54`) |
 | +0x4DC / +0x4DD | per-voice filter enable / fractional-rate enable (`FUN_080BA326` resets the filter at +0x4EC) |
 | +0x4EC | per-voice filter object (`FUN_11A078A8` cutoff, `FUN_11A077FE` res, `FUN_11A06B9C` mode) |
 

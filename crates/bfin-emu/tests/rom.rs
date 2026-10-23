@@ -624,7 +624,7 @@ fn rom_call_at_loop_bottom_continues_loop() {
 #[test]
 fn rom_open_routines_stay_unimplemented() {
     let mut m = load();
-    for target in [0x0401_730c, 0x0401_acfc, 0x0402_2680, 0x0401_75a4] {
+    for target in [0x0402_319c, 0x0402_0218] {
         let e = m
             .call(target, &[0x0800_4000, 0x0800_4000, 16], 100)
             .unwrap_err();
@@ -633,4 +633,181 @@ fn rom_open_routines_stay_unimplemented() {
             "{e:?}"
         );
     }
+}
+
+// ---- routines resolved for the audio path (Task 5) ---------------------------------------
+
+/// The 35 taps FUN_11a04d0c writes to 0x11902F08 (symmetric linear-phase low-pass).
+const TAPS: [u32; 18] = [
+    0x03ac_acf0,
+    0xffe7_d394,
+    0xffac_8028,
+    0x00f7_ce97,
+    0xfe49_e4a4,
+    0x0262_1658,
+    0xfd32_c2e4,
+    0x02c4_a8a0,
+    0xfddd_82ac,
+    0x00d0_b7f9,
+    0x012f_977e,
+    0xfc3d_7f0c,
+    0x06b4_b820,
+    0xf641_0380,
+    0x0c90_8280,
+    0xf126_8340,
+    0x1056_7960,
+    0x6f25_3900,
+];
+
+fn firmware_taps() -> Vec<i32> {
+    let half: Vec<i32> = TAPS.iter().map(|&t| t as i32).collect();
+    half.iter()
+        .chain(half[..17].iter().rev())
+        .copied()
+        .collect()
+}
+
+/// fir_state_fr32 at `s` as FUN_11a03d6a builds it: {h, d, p = d, k, l = 0}, delay at s + 0x14.
+fn fir_state(m: &mut Machine, s: u32, h: u32, k: u32) {
+    let d = s + 0x14;
+    put(m, s, &[h as i32, d as i32, d as i32, k as i32, 0]);
+    put(m, d, &vec![0; k as usize]);
+}
+
+/// fir_fr32(x, y, n, state): R0 = x, R1 = y, R2 = n, [SP+12] = state (main process 0x11A030A2).
+#[test]
+fn rom_fir_fr32_impulse_response_spans_blocks() {
+    let mut m = load();
+    let (h, s, x) = (0x0800_7400u32, 0x0800_7500u32, 0x0800_7600u32);
+    let taps = firmware_taps();
+    put(&mut m, h, &taps);
+    fir_state(&mut m, s, h, 35);
+    let mut y = Vec::new();
+    for blk in 0..3 {
+        let mut input = [0i32; 16];
+        if blk == 0 {
+            input[0] = i32::MIN; // -1.0: every product is exact
+        }
+        put(&mut m, x, &input);
+        m.call(0x0401_730c, &[x, x, 16, s], 100).unwrap(); // in place, as the firmware calls it
+        y.extend(get(&m, x, 16));
+    }
+    // y[n] = -h[n]: the negated taps, then silence
+    let neg: Vec<i32> = taps.iter().map(|&t| -t).collect();
+    assert_eq!(&y[..35], &neg[..]);
+    assert!(y[35..].iter().all(|&v| v == 0));
+    // the state pointer has advanced 48 samples around the 35-word delay line
+    assert_eq!(m.read_u32(s + 8), s + 0x14 + 4 * (48 % 35));
+}
+
+#[test]
+fn rom_fir_fr32_sums_and_rounds_once() {
+    let mut m = load();
+    let (h, s, x, y) = (
+        0x0800_7400u32,
+        0x0800_7500u32,
+        0x0800_7600u32,
+        0x0800_7700u32,
+    );
+    put(&mut m, h, &[0x4000_0000, 0x4000_0000, 0x4000_0000]); // three taps of 0.5
+    fir_state(&mut m, s, h, 3);
+    put(&mut m, x, &[3, 3, 3, i32::MAX, i32::MAX, i32::MAX]);
+    m.call(0x0401_730c, &[x, y, 6, s], 100).unwrap();
+    // 1.5, 3, 4.5 -> ties to even 2, 3, 4 (one rounding of the exact sum); then saturation
+    assert_eq!(
+        get(&m, y, 6),
+        vec![2, 3, 4, 0x4000_0002, 0x7fff_ffff, 0x7fff_ffff]
+    );
+}
+
+/// mean_fr32(a, n): R0 = a, R1 = n -> R0 (main process 0x11A033A6, envelope follower).
+#[test]
+fn rom_mean_fr32() {
+    let mut m = load();
+    put(
+        &mut m,
+        A,
+        &(1..=16).map(|i| i * 0x0100_0000).collect::<Vec<_>>(),
+    );
+    assert_eq!(rc(&mut m, 0x0401_acfc, &[A, 16]), 0x0880_0000); // mean of 1..16 = 8.5
+    put(&mut m, A, &[i32::MAX; 16]);
+    assert_eq!(rc(&mut m, 0x0401_acfc, &[A, 16]), i32::MAX as u32); // no overflow
+    put(&mut m, A, &[7, 8, 8, 8]);
+    assert_eq!(rc(&mut m, 0x0401_acfc, &[A, 4]), 7); // 31 / 4 truncates (CONFIDENCE: low)
+    put(&mut m, A, &[-7, -8, -8, -8]);
+    assert_eq!(rc(&mut m, 0x0401_acfc, &[A, 4]), (-7i32) as u32);
+}
+
+#[test]
+fn rom_floorf_sqrtf_cosf() {
+    let mut m = load();
+    for (x, want) in [
+        (2.75f32, 2.0f32),
+        (-2.25, -3.0),
+        (5.0, 5.0),
+        (0.5, 0.0),
+        (-0.0, -0.0),
+    ] {
+        let got = ff(&mut m, 0x0401_75a4, &[x]);
+        assert_eq!(got.to_bits(), want.to_bits(), "floorf({x})");
+    }
+    for x in [0.0f32, 0.25, 0.5, 2.0, 1e-3] {
+        assert_eq!(ff(&mut m, 0x0401_d7e0, &[x]), x.sqrt(), "sqrtf({x})");
+    }
+    for x in [0.0f32, 1.0, 14.137167, -3.0] {
+        assert_eq!(
+            ff(&mut m, 0x0401_5188, &[x]),
+            (x as f64).cos() as f32,
+            "cosf({x})"
+        );
+    }
+}
+
+/// Unsigned remainder (voice render 0x080B9488: position % old grain length).
+#[test]
+fn rom_u_mod() {
+    let mut m = load();
+    assert_eq!(rc(&mut m, 0x0402_287c, &[100, 7]), 2);
+    assert_eq!(
+        rc(&mut m, 0x0402_287c, &[0xffff_fff0, 0x0018_0000]),
+        0xffff_fff0 % 0x0018_0000
+    );
+    assert_eq!(rc(&mut m, 0x0402_287c, &[5, 0]), 5); // CONFIDENCE: low (never observed)
+}
+
+/// 9.31 accum multiply: (R0:R1) * (R2:[SP+12]) with [SP+16] = 0 -> R0:R1, operands and result
+/// as a low word plus a sign-extended high byte.
+#[test]
+fn rom_accum_mul() {
+    let mut m = load();
+    let mut mul = |a: i64, b: i64| {
+        rc(
+            &mut m,
+            0x0402_2680,
+            &[a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32, 0],
+        );
+        let (r0, r1) = (m.reg(Reg::R(0)), m.reg(Reg::R(1)));
+        ((r1 as u64) << 32 | r0 as u64) as i64
+    };
+    const ONE: i64 = 1 << 31;
+    assert_eq!(mul(ONE / 2, 3 * ONE), 3 * ONE / 2);
+    assert_eq!(mul(-ONE / 2, 3 * ONE), -3 * ONE / 2);
+    assert_eq!(mul(ONE / 4, -ONE / 2), -ONE / 8);
+    assert_eq!(mul(3, ONE / 2), 1); // 1.5 LSB -> 1 (floor; CONFIDENCE: low)
+    assert_eq!(mul(-3, ONE / 2), -2);
+    const MAX: i64 = (1 << 39) - 1;
+    assert_eq!(mul(200 * ONE, 200 * ONE), MAX); // saturates to 40 bits
+    assert_eq!(mul(-200 * ONE, 200 * ONE), -MAX - 1);
+    // a non-zero third argument has no established contract
+    let e = m.call(0x0402_2680, &[0, 0, 0, 0, 1], 100).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            EmuError::UnimplementedRom {
+                target: 0x0402_2680,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }

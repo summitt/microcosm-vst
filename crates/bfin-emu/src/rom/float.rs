@@ -172,3 +172,35 @@ pub fn modff(m: &mut Machine) -> R {
         },
     )
 }
+
+/// `floorf(x)` at 0x040175A4. Evidence:
+/// - one float argument in R0, result consumed as a float: FUN_080b8616 splits a value into
+///   integer and fraction as `i = f2i(g(x)); frac = x - i2f(i)` (0x080B8692); FUN_080d64ac
+///   quantises a knob as `g(v / s) * s` (0x080D6572, 0x080D661C); FUN_11a07e40 takes
+///   `f2i(g(pos))` of a read position (0x11A07F06);
+/// - the boot-ROM library is laid out alphabetically (see `fract::fir_fr32`): the routine lies
+///   between fir_fr32 (0x0401730C) and gen_* (0x04018634), where `floorf` is the only one-argument
+///   float function (fabsf, ceilf, expf sort before fir; fmodf, frexpf take two arguments).
+///
+/// CONFIDENCE: medium (floor vs trunc differ only for negative inputs, none observed).
+pub fn floorf(m: &mut Machine) -> R {
+    ret(m, fa(m).floor())
+}
+
+/// `sqrtf(x)` at 0x0401D7E0. Evidence: the easing curves in FUN_080e2144 (decomp.c:38150): cases
+/// 0xF / 0x10 / 0x11 are Penner's circular easings (in, out, in-out: `(1 - g(..)) * 0.5` for
+/// x < 0.5 and `(g(..) + 1) * 0.5` above), next to the Penner back (case 0x12, constants 1.70158 /
+/// 2.70158) and elastic (cases 0x13 / 0x14) easings; the circular ones need a square root. The
+/// alphabetical ROM layout puts it after sinf (0x0401CFB8) and before vecsmlt (0x0401EB70).
+/// Correctly rounded binary32 (as IEEE sqrt). CONFIDENCE: medium.
+pub fn sqrtf(m: &mut Machine) -> R {
+    ret(m, fa(m).sqrt())
+}
+
+/// `cosf(x)` at 0x04015188. Evidence: easing case 0x14 (decomp.c:38238) is `(x - 1)^4 * g(4.5 pi
+/// x)`, an elastic easing; the alphabetical ROM layout places it between cos_fr32 (0x04014E40) and
+/// fir_fr32 (0x0401730C), where `cosf` sorts (`sinf` is 0x0401CFB8). Computed in binary64 and
+/// rounded. CONFIDENCE: medium; last bit low (as `sinf`).
+pub fn cosf(m: &mut Machine) -> R {
+    ret(m, (fa(m) as f64).cos() as f32)
+}

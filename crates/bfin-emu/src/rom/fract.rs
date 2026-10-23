@@ -174,3 +174,130 @@ pub fn gen_window(m: &mut Machine) -> R {
     }
     Ok(())
 }
+
+/// Reads `n` fract32 words at `at`.
+fn read_words(m: &Machine, at: u32, n: u32) -> Result<Vec<i32>, EmuError> {
+    Ok(m.try_read_bytes(at, 4 * n as usize)?
+        .chunks(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+/// Rounds a fract32 x fract32 product sum (scaled by 2^62) to fract32: to nearest, ties to even
+/// (the Blackfin default unbiased rounding), saturating.
+fn round_acc(acc: i128) -> i32 {
+    let mut q = acc >> 31;
+    let rem = acc & 0x7FFF_FFFF;
+    if rem > 0x4000_0000 || (rem == 0x4000_0000 && q & 1 == 1) {
+        q += 1;
+    }
+    q.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+}
+
+/// libdsp `fir_fr32(x[], y[], n, fir_state_fr32 *s)` at 0x0401730C: `y[i] = sum_j h[j] * x[i-j]`
+/// over `k` taps, the past inputs kept in the circular delay line of the state. Arguments:
+/// R0 = x, R1 = y (in place at both call sites), R2 = n, `[SP+12]` = state.
+///
+/// State (`fir_state_fr32`, libdsp `fir_init(s, h, d, k, l)`): `+0 h` coefficients, `+4 d` delay
+/// line (k words), `+8 p` read/write pointer into d, `+0xC k` taps, `+0x10 l` (interpolation
+/// index, unused by `fir_fr32`). Evidence:
+/// - FUN_11a03d6a (0x11A03F30-0x11A03F6A) fills both states 0x11902DC8 / 0x11902E68 as
+///   `{h = 0x11902F08, d = p = state + 0x14, k = 35, l = 0}`: each delay line is exactly the 35
+///   words between its state and the next object (0x11902DDC..0x11902E68, 0x11902E7C..0x11902F08);
+/// - FUN_11a04d0c writes the 35 coefficients at 0x11902F08: symmetric (h[j] = h[34-j], centre
+///   0x6F253900), sum 1.0555, a linear-phase low-pass (about +-0.5 dB to 20 kHz, -40 dB above
+///   22 kHz at 48 kHz): an anti-alias/band-limit FIR, which no IIR coefficient layout fits;
+/// - main process 0x11A030A2 / 0x11A030BE filters the 16-sample input blocks in place;
+/// - the boot-ROM library is laid out alphabetically (cos_fr32 0x04014E40, cosf 0x04015188,
+///   **fir_fr32 0x0401730C**, floorf 0x040175A4, gen_* 0x04018634, mean_fr32 0x0401ACFC, modff
+///   0x0401ADEC, sin_fr32, sinf, sqrtf, vecsmlt, vecvadd, vecvmlt), which places this routine
+///   between cosf and floorf.
+///
+/// The symmetric taps make the coefficient order irrelevant for the firmware's filter; the delay
+/// line is private to this routine, so its internal order is the HLE's choice (newest sample at
+/// `p`, `p` advancing circularly). Products are summed exactly and rounded once.
+/// CONFIDENCE: high for the operation (k-tap FIR with state); low for the last bit (the ROM's
+/// accumulator width and final rounding are unknown).
+pub fn fir_fr32(m: &mut Machine) -> R {
+    let (x, y, n, s) = (arg(m, 0)?, arg(m, 1)?, arg(m, 2)? as i32, arg(m, 3)?);
+    let h = m.try_read_u32(s)?;
+    let d = m.try_read_u32(s + 4)?;
+    let mut p = m.try_read_u32(s + 8)?;
+    let k = m.try_read_u32(s + 12)? as i32;
+    if n <= 0 || k <= 0 {
+        return Ok(());
+    }
+    let (n, k) = (n as u32, k as u32);
+    let taps = read_words(m, h, k)?;
+    let mut delay = read_words(m, d, k)?;
+    let input = read_words(m, x, n)?;
+    let mut pos = p.wrapping_sub(d) / 4 % k;
+    let mut out = Vec::with_capacity(4 * n as usize);
+    for &v in &input {
+        delay[pos as usize] = v;
+        let acc: i128 = (0..k)
+            .map(|j| taps[j as usize] as i128 * delay[((pos + k - j) % k) as usize] as i128)
+            .sum();
+        out.extend_from_slice(&round_acc(acc).to_le_bytes());
+        pos = (pos + 1) % k;
+    }
+    p = d + 4 * pos;
+    let bytes: Vec<u8> = delay.iter().flat_map(|v| v.to_le_bytes()).collect();
+    m.try_write_bytes(d, &bytes)?;
+    m.try_write_u32(s + 8, p)?;
+    m.try_write_bytes(y, &out)
+}
+
+/// libdsp `mean_fr32(a[], n)` at 0x0401ACFC: the arithmetic mean of `n` fract32 values, in R0.
+/// Evidence:
+/// - the single call (main process 0x11A033A6, R0 = obj+0xB4C, R1 = 16) reduces the 16
+///   per-sample outputs of the two-stage attack/release envelope follower (obj+0x710 / +0x740)
+///   to one value per block, stored at obj+0x758 (0x08004ED8) and read once per block by the
+///   level logic FUN_080d6c96 (`fr32_to_f`, then a one-pole smoother);
+/// - the alphabetical ROM layout (see [`fir_fr32`]) puts it between gen_* (0x04018634) and modff
+///   (0x0401ADEC): of the libdsp (pointer, count) -> fract32 reductions (mean, rms, var, vecmax,
+///   vecmin, ...) only `mean_fr32` sorts there, and its 240-byte size fits.
+///
+/// CONFIDENCE: medium for the identity (from the layout); low for rounding (the exact sum divided
+/// by n, truncated toward zero; the firmware's input is a non-negative envelope, where this equals
+/// floor).
+pub fn mean_fr32(m: &mut Machine) -> R {
+    let (a, n) = (arg(m, 0)?, arg(m, 1)? as i32);
+    if n <= 0 {
+        set_r0(m, 0);
+        return Ok(());
+    }
+    let sum: i64 = read_words(m, a, n as u32)?.iter().map(|&v| v as i64).sum();
+    set_r0(m, (sum / n as i64) as i32 as u32);
+    Ok(())
+}
+
+/// 9.31 `accum` multiply at 0x04022680: `(a, b, c)` with `a` in R0:R1, `b` in R2:`[SP+12]` (each a
+/// 64-bit value whose high word is the sign-extended accumulator byte) and `c` in `[SP+16]`;
+/// result `(a * b) >> 31` in R0:R1, saturated to the 40-bit range. Evidence:
+/// - every call passes c = 0 and builds the operands as accum values (`R3 = R3.B (X)` for the
+///   high byte, 0x11A02262, 0x11A08E38, 0x11A08000) and moves the result into an accumulator
+///   (`A0.W = R0; A0.X = R1`, 0x11A022A2) or converts it with `i64_to_f` and multiplies by 2^-31
+///   (exponent - 31, 0x11A08E4E-0x11A08E62): the result is 9.31;
+/// - FUN_11a07e40 (0x11A08024) multiplies a `sin_fr32` value (sign-extended to an accum) by the
+///   accum `f_to_accum(0.5 * x)`; FUN_11a0225a chains it with the accum constants at 0x11B006B4.
+///
+/// CONFIDENCE: medium for the operation; low for rounding (floor, i.e. an arithmetic shift, is
+/// chosen) and saturation. The meaning of `c` is unknown: a non-zero `c` is reported as
+/// `UnimplementedRom` instead of being guessed.
+pub fn accum_mul(m: &mut Machine) -> R {
+    const MAX: i128 = (1 << 39) - 1;
+    const MIN: i128 = -(1 << 39);
+    if arg(m, 4)? != 0 {
+        return Err(EmuError::UnimplementedRom {
+            pc: m.reg(crate::reg::Reg::RETS),
+            target: 0x0402_2680,
+        });
+    }
+    let a = acc40(r(m, 0), r(m, 1)) as i128;
+    let b = acc40(r(m, 2), arg(m, 3)?) as i128;
+    let p = ((a * b) >> 31).clamp(MIN, MAX) as i64;
+    set_r0(m, p as u32);
+    m.set_reg(crate::reg::Reg::R(1), (p >> 32) as u32);
+    Ok(())
+}

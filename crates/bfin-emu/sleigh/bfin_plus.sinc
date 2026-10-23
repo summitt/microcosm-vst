@@ -156,6 +156,21 @@ DSP: xdr6 "=" xdr3 "*" xdr0^M32OPT is (w12_15=0xc & w9_10=1 & w4=1 & w3=0 & w2=0
   xdr6 = M32RES;
 }
 
+# ---- Dsp32Mult Mult64 (Rev 2.1): Dreg pair = Dreg * Dreg, the Mult32 encoding with P=1 --------
+# 32 x 32 -> 64-bit product into R(dst+1):R(dst) (high:low). The firmware uses only (IS,NS)
+# (signed; constant-division idiom `R3:2 = R0 * R6` with R6 = 0x68DB8BAD, then
+# `R3 >>>= 12; R0 >>>= 31; q = R3 - R0` = R0 / 10000, e.g. 0x11A025A6, 0x11A069C0) and (IU,NS)
+# (unsigned; |a| * |b| of a sign-magnitude fract multiply, 0x11A083A8). Other modes stay
+# undecodable. Ghidra's spec does not decode this form either (its listing stops there).
+M64RES: is (w5_8=2 | w5_8=3); xdr3 & xdr0 { local p:8 = sext(xdr3) * sext(xdr0); export p; }
+M64RES: is (w5_8=6 | w5_8=7); xdr3 & xdr0 { local p:8 = zext(xdr3) * zext(xdr0); export p; }
+
+DSP: DP1 ":" xdr6 "=" xdr3 "*" xdr0^M32OPT is (w12_15=0xc & w9_10=1 & w4=1 & w3=1 & w2=0 & w0_1=1 & M32OPT; x13=1 & x11_12=0 & xdr6 & xdr3 & xdr0 & DP1) & M64RES {
+  local p:8 = M64RES;
+  xdr6 = p:4;
+  DP1 = p(4);
+}
+
 # ---- ROM sparse-switch helper (BF70x ROM 0x04022A84) ---------------------------------
 # Observed use: P0 = table {n, key[n], default, target[n]}, R0 = key, then JUMP.A 0x04022A84.
 # Modelled as the table lookup followed by an indirect branch so jump tables can be recovered.

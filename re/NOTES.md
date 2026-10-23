@@ -113,7 +113,7 @@ L2 (e.g. ARP `FUN_080CAC9A`: steps = int(Activity·7)+1). Effect order assumed =
 ### Q3 — voice struct: partially answered
 
 Grain trigger `FUN_080B8C68` and render `FUN_080B93DC` read; field map in `voice_engine.md` (length, start,
-direction, speed mode 1×/2×/4×/fractional, window shapes {flat, decay, triangle, rise, sqrt, trapezoid}, L/R gains,
+direction, speed mode 1×/2×/4×/fractional, window shapes {flat, decay, triangle, rise, sine, trapezoid}, L/R gains,
 onset-follow, repeat interval modes). Record buffer 0x180000 samples. Not yet: inner interpolation loop, bit-crusher,
 per-voice filter internals.
 
