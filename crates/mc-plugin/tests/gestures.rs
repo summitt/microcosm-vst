@@ -195,3 +195,25 @@ fn selector_scroll_during_press_cancels_hold_and_click() {
         Some(UiOutput::Toggle(ToggleTarget::Reverse, true))
     );
 }
+
+#[test]
+fn press_travel_is_distance() {
+    assert_eq!(press_travel((0., 0.), (3., 4.)), 5.0);
+}
+
+#[test]
+fn selector_small_drag_cancels_hold() {
+    let user = PresetId(50);
+    let mut s = Selector::default();
+    let origin = (10.0, 10.0);
+    assert_eq!(s.press(Gesture::Down, 0, user, true, false), None);
+    // Per-frame increase of the travel from the press origin, 4 px in total by t=500.
+    let mut last = 0.0;
+    for pointer in [(10.0, 11.0), (10.0, 12.0), (10.0, 13.0), (10.0, 14.0)] {
+        let total = press_travel(origin, pointer);
+        s.motion(total - last, false);
+        last = total;
+    }
+    assert_eq!(s.tick(800, user, true), None);
+    assert_eq!(s.press(Gesture::Up, 900, user, true, false), None);
+}

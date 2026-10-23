@@ -5,7 +5,7 @@ use super::format::{bar_states, strip_text, BarLook};
 use super::knob::Knobs;
 use super::layout::{self, Control, FootId, LooperOpt};
 use super::theme;
-use crate::gestures::{Footswitches, Gesture, Selector, Shift, ToggleTarget, UiOutput};
+use crate::gestures::{press_travel, Footswitches, Gesture, Selector, Shift, ToggleTarget, UiOutput};
 use crate::params::MicrocosmParams;
 use crate::shared::{Shared, UiCommand};
 use mc_dsp::{Effect, LooperState, PresetId, PRESET_COUNT};
@@ -30,6 +30,9 @@ pub struct Panel {
     /// A host gesture on `preset` is open for the selector drag in progress.
     sel_gesture: bool,
     sel_down: bool,
+    /// Pointer position and travel so far for the selector press in progress.
+    sel_origin: Option<(f32, f32)>,
+    sel_last_travel: f32,
     foot_down: [bool; 3],
     shift_down: bool,
 }
@@ -44,6 +47,8 @@ impl Default for Panel {
             scroll_acc: 0.0,
             sel_gesture: false,
             sel_down: false,
+            sel_origin: None,
+            sel_last_travel: 0.0,
             foot_down: [false; 3],
             shift_down: false,
         }
@@ -171,13 +176,23 @@ impl Panel {
         let reverse = params.reverse.value();
         if d {
             self.drag_acc = 0.0;
+            self.sel_origin = resp.interact_pointer_pos().map(|p| (p.x, p.y));
+            self.sel_last_travel = 0.0;
             let out = self.selector.press(Gesture::Down, now_ms, preset, cp, reverse);
             self.emit(out, setter, knobs);
         }
 
         // Any pointer travel or scroll during the press makes it a rotation (no hold, no click).
         let scroll = if resp.hovered() { ui.input(|i| i.raw_scroll_delta.y) } else { 0.0 };
-        let travel = if resp.dragged() { resp.drag_delta().length() } else { 0.0 };
+        // egui reports `dragged()` only after ~6 px, so measure from the press origin instead.
+        let mut travel = 0.0;
+        if resp.is_pointer_button_down_on() {
+            if let (Some(o), Some(p)) = (self.sel_origin, resp.interact_pointer_pos()) {
+                let total = press_travel(o, (p.x, p.y));
+                travel = (total - self.sel_last_travel).max(0.0);
+                self.sel_last_travel = self.sel_last_travel.max(total);
+            }
+        }
         self.selector.motion(travel, scroll != 0.0);
 
         // One host gesture spans the whole selector drag, like the knobs.

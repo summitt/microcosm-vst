@@ -141,6 +141,11 @@ impl Footswitches {
 /// knob: it then neither fires the hold (copy/save) nor toggles FWD/REV on release.
 pub const SELECTOR_MOVE_PX: f32 = 3.0;
 
+/// Euclidean distance in px between the press origin and the pointer now.
+pub fn press_travel(origin: (f32, f32), now: (f32, f32)) -> f32 {
+    (now.0 - origin.0).hypot(now.1 - origin.1)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SelectorPress {
     since: u64,
