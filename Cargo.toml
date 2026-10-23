@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bfin-emu", "crates/mc-ref", "crates/mc-dsp", "crates/mc-plugin", "xtask"]
+members = ["crates/bfin-emu", "crates/mc-ref", "crates/mc-dsp", "crates/mc-diff", "crates/mc-plugin", "xtask"]
 
 [workspace.package]
 edition = "2021"
@@ -13,6 +13,9 @@ opt-level = 2
 # The emulator's own run loop (one host call per guest instruction) dominates too: optimising
 # bfin-emu as well roughly halves the test suite (renders need seconds of firmware audio).
 [profile.dev.package.bfin-emu]
+opt-level = 2
+# The firmware oracle replays thousands of captured calls through its own decode/compare loops.
+[profile.dev.package.mc-diff]
 opt-level = 2
 
 [profile.release]

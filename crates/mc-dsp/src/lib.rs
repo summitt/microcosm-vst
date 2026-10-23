@@ -3,8 +3,10 @@
 
 pub mod controls;
 pub mod engine;
+pub mod fixed;
 pub mod placeholder;
 pub mod presets;
+pub mod rom;
 
 pub use controls::{
     looper_speed_ratio, ControlState, FadeShape, HoldStyle, LoopOrder, ReverbMode, Subdivision,

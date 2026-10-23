@@ -200,10 +200,42 @@ fn pots_scanned(m: &Machine) -> Result<bool, EmuError> {
 /// handler, and leaves PC at the ELF entry.
 pub fn prepare(elf: &Path, mmr: Box<dyn MmrHandler>) -> anyhow::Result<Machine> {
     let mut m = Machine::load_elf(elf)?;
-    crate::rom::install_all(&mut m);
     for &(start, end) in L1_UNLOADED {
         m.map_ram(start, end - start)?;
     }
+    install_hooks(&mut m, mmr);
+    m.set_pc(ENTRY);
+    Ok(m)
+}
+
+/// Loads a snapshot of a booted machine ([`Machine::save_snapshot`]) and puts back what a
+/// snapshot does not hold, so the result runs blocks, MIDI and timer ticks as the saved machine
+/// would: the ROM, boot and RTOS hooks, the MMR handler `mmr` (the caller supplies it in the
+/// saved machine's state), and the parts of the unloaded L1 the firmware had not yet written
+/// (never-written pages are not dumped).
+pub fn restore(elf: &Path, dir: &Path, mmr: Box<dyn MmrHandler>) -> anyhow::Result<Machine> {
+    let mut m = Machine::load_snapshot(elf, dir)?;
+    for &(start, end) in L1_UNLOADED {
+        let mut a = start;
+        while a < end {
+            if m.try_read_bytes(a, 1).is_ok() {
+                a += 1;
+                continue;
+            }
+            let run = a;
+            while a < end && m.try_read_bytes(a, 1).is_err() {
+                a += 1;
+            }
+            m.map_ram(run, a - run)?;
+        }
+    }
+    install_hooks(&mut m, mmr);
+    Ok(m)
+}
+
+/// The ROM, boot and RTOS hooks and the MMR handler (everything [`prepare`] adds besides memory).
+fn install_hooks(m: &mut Machine, mmr: Box<dyn MmrHandler>) {
+    crate::rom::install_all(m);
     m.set_mmr_handler(mmr);
     m.hook(RAISE_IVG15, enter_ivg15);
     for &(addr, _, f) in RTOS_HOOKS {
@@ -212,8 +244,6 @@ pub fn prepare(elf: &Path, mmr: Box<dyn MmrHandler>) -> anyhow::Result<Machine> 
     for &(addr, f) in FATAL_HOOKS {
         m.hook(addr, f);
     }
-    m.set_pc(ENTRY);
-    Ok(m)
 }
 
 /// Peripheral registers the firmware reads (boot, audio blocks, MIDI, preset loads), with the
