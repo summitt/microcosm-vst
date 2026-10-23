@@ -87,9 +87,9 @@ pub fn shl64(m: &mut Machine) -> R {
 }
 
 /// Unsigned `a % b` at 0x0402287C. Evidence: voice render FUN_080b93dc (0x080B9488): when a
-/// grain's length shrinks (new length `+0x184` below the old one `+0x138`, both at most 0x180000
-/// samples, compared unsigned), it adds `g(+0x1B0, old length)` to the read position: the offset
-/// wrapped into the old length. The routine follows `i_mod` (0x0402279C) in the runtime library
+/// grain's length grows (old length `+0x138` below the new one `+0x184`, both at most 0x180000
+/// samples, compared unsigned), it adds `g(+0x1B0, old length)` to the repeat count `+0x1F0`:
+/// the sample index wrapped into the old length (re/findings/voice-render.md §2.1). The routine follows `i_mod` (0x0402279C) in the runtime library
 /// just as `u_div` follows `i_div`. CONFIDENCE: medium (division by zero, never observed: low).
 pub fn u_mod(m: &mut Machine) -> R {
     set_r0(m, udivrem(r(m, 0), r(m, 1)).1);

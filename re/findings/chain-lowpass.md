@@ -190,5 +190,7 @@ does exercise the feedback path.
    clock and keeps the byte.
 2. `accum_div` is an HLE ROM routine (`rom-routines.md`, CONFIDENCE medium); the setters depend
    on it. They match the emulator; the hardware's rounding of the divide is unverified.
-3. The per-sample/mono process variants and the mode outputs (F+0xA4..+0xB0) are Task 11's.
+3. The voices do not use the per-sample/mono variants either: the voice render runs its own inline
+   two-pole variants on voice+0x4EC (`voice-render.md` §2.6, `ResonantFilter::process_voice`), which
+   write F+0x94/+0x98 and F+0xA4/+0xA8. The other variants (and F+0xAC/+0xB0) still have no caller found.
 4. The test settles the glide by writing app+0x475C; the glide itself is proven separately.

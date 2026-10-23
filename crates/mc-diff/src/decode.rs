@@ -194,15 +194,17 @@ pub const RESONANT_FILTER_LEN: usize = 0xEC;
 
 /// Byte ranges of the resonant filter struct that [`decode_resonant_filter`] reads; the rest
 /// (the clock at +0x00 and the fields only the per-sample process variants use) is not modelled.
-pub const RESONANT_FILTER_FIELDS: [(usize, usize); 13] = [
+pub const RESONANT_FILTER_FIELDS: [(usize, usize); 15] = [
     (0x28, 0x30), // step, step_now
     (0x34, 0x49), // q, q_copy, fb_lo, fb_hi, fb (low word + byte)
     (0x50, 0x54), // mode
     (0x54, 0x55), // mode_flag
     (0x58, 0x68), // left
     (0x70, 0x80), // right
+    (0x94, 0x9C), // feedback_l, feedback_r
     (0x9D, 0x9E), // bypass
     (0xA0, 0xA4), // resonance
+    (0xA4, 0xAC), // last_l, last_r
     (0xB4, 0xB8), // coef
     (0xB8, 0xBC), // coef_set
     (0xBC, 0xC0), // coef_target
@@ -226,8 +228,12 @@ pub fn decode_resonant_filter(bytes: &[u8]) -> ResonantFilter {
         mode_flag: bytes[0x54],
         left: std::array::from_fn(|i| word(bytes, 0x58 + 4 * i)),
         right: std::array::from_fn(|i| word(bytes, 0x70 + 4 * i)),
+        feedback_l: word(bytes, 0x94),
+        feedback_r: word(bytes, 0x98),
         bypass: bytes[0x9D] != 0,
         resonance: float(bytes, 0xA0),
+        last_l: word(bytes, 0xA4),
+        last_r: word(bytes, 0xA8),
         coef: word(bytes, 0xB4),
         coef_set: word(bytes, 0xB8),
         coef_target: word(bytes, 0xBC),
@@ -451,54 +457,155 @@ pub fn reverb_line_fields() -> Vec<(usize, usize)> {
 pub const VOICE_LEN: usize = 0x748;
 
 /// One modelled voice field: `w` a 32-bit word, `f` a float, `b` a byte, `a` a 9.31
-/// accumulator (word plus sign-extended byte at +4).
+/// accumulator (word plus sign-extended byte at +4), `w16` 16 consecutive words, `a16` 16
+/// accumulators 8 bytes apart (bytes +5..+7 of each are not part of it). The voice's filter
+/// (+0x4EC, [`VOICE_FILTER`]) is decoded with [`decode_resonant_filter`] and covered by
+/// [`voice_byte_modelled`] and [`voice_field_bits`] too.
 macro_rules! voice_layout {
     ($($off:literal $kind:ident $name:ident),* $(,)?) => {
-        /// A grain voice (re/findings/voice-trigger.md §3) from its 0x748 bytes. Bytes outside
-        /// [`VOICE_FIELDS`] are not modelled.
+        /// A grain voice (re/findings/voice-trigger.md §3, re/findings/voice-render.md §3) from
+        /// its 0x748 bytes. Bytes outside the modelled fields ([`voice_byte_modelled`]) are not
+        /// modelled.
         pub fn decode_voice(bytes: &[u8]) -> Voice {
             let mut v = Voice::new(0);
             $( v.$name = voice_layout!(@get $kind bytes $off); )*
+            v.filter = decode_resonant_filter(&bytes[VOICE_FILTER..VOICE_FILTER + RESONANT_FILTER_LEN]);
             v
         }
 
-        /// `(name, start, end)` of every voice field [`decode_voice`] reads.
+        /// `(name, start, end)` of every voice field [`decode_voice`] reads, except the filter's
+        /// (see [`voice_byte_modelled`]).
         pub const VOICE_FIELDS: &[(&str, usize, usize)] = &[
             $( (stringify!($name), $off, $off + voice_layout!(@size $kind)) ),*
         ];
 
-        /// Every modelled voice field as `(name, raw bits)` (floats by their bit patterns), for
+        /// Every modelled voice field as `(name, raw bits)` (floats by their bit patterns; one
+        /// entry per array element, `name[i]`; the filter's fields as `filter.name`), for
         /// comparisons that name the field that differs.
-        pub fn voice_field_bits(v: &Voice) -> Vec<(&'static str, u64)> {
-            vec![ $( (stringify!($name), voice_layout!(@bits $kind v.$name)) ),* ]
+        pub fn voice_field_bits(v: &Voice) -> Vec<(String, u64)> {
+            let mut out = Vec::new();
+            $( voice_layout!(@bits $kind out stringify!($name), v.$name); )*
+            for (name, bits) in resonant_filter_bits(&v.filter) {
+                out.push((format!("filter.{name}"), bits));
+            }
+            out
         }
     };
     (@get w $b:ident $off:literal) => { word($b, $off) as _ };
     (@get f $b:ident $off:literal) => { float($b, $off) };
     (@get b $b:ident $off:literal) => { $b[$off] };
-    (@get a $b:ident $off:literal) => {
-        (word($b, $off) as u32 as i64) | (($b[$off + 4] as i8 as i64) << 32)
-    };
+    (@get a $b:ident $off:literal) => { accum($b, $off) };
+    (@get w16 $b:ident $off:literal) => { words16($b, $off) };
+    (@get a16 $b:ident $off:literal) => { std::array::from_fn(|i| accum($b, $off + 8 * i)) };
     (@size w) => { 4 };
     (@size f) => { 4 };
     (@size b) => { 1 };
     (@size a) => { 5 };
-    (@bits w $v:expr) => { $v as u32 as u64 };
-    (@bits f $v:expr) => { $v.to_bits() as u64 };
-    (@bits b $v:expr) => { $v as u64 };
-    (@bits a $v:expr) => { $v as u64 };
+    (@size w16) => { 64 };
+    (@size a16) => { 128 };
+    (@bits w $out:ident $n:expr, $v:expr) => { $out.push(($n.to_string(), $v as u32 as u64)) };
+    (@bits f $out:ident $n:expr, $v:expr) => { $out.push(($n.to_string(), $v.to_bits() as u64)) };
+    (@bits b $out:ident $n:expr, $v:expr) => { $out.push(($n.to_string(), $v as u64)) };
+    (@bits a $out:ident $n:expr, $v:expr) => { $out.push(($n.to_string(), $v as u64)) };
+    (@bits w16 $out:ident $n:expr, $v:expr) => {
+        for (i, x) in $v.iter().enumerate() {
+            $out.push((format!("{}[{i}]", $n), *x as u32 as u64));
+        }
+    };
+    (@bits a16 $out:ident $n:expr, $v:expr) => {
+        for (i, x) in $v.iter().enumerate() {
+            $out.push((format!("{}[{i}]", $n), *x as u64));
+        }
+    };
+}
+
+fn accum(b: &[u8], off: usize) -> i64 {
+    (word(b, off) as u32 as i64) | ((b[off + 4] as i8 as i64) << 32)
+}
+
+/// Offset of a voice's resonant filter (re/findings/voice-render.md §6).
+pub const VOICE_FILTER: usize = 0x4EC;
+
+/// Whether byte `off` of a voice belongs to a field [`decode_voice`] models (the named fields,
+/// the 16-entry blocks, and the modelled fields of the filter at [`VOICE_FILTER`]; an `a16`
+/// block's spare bytes +5..+7 of each entry are not modelled).
+pub fn voice_byte_modelled(off: usize) -> bool {
+    let named = VOICE_FIELDS.iter().any(|&(name, a, b)| {
+        (a..b).contains(&off) && (!VOICE_ACCUM_BLOCKS.contains(&name) || (off - a) % 8 < 5)
+    });
+    let filter = off.checked_sub(VOICE_FILTER).is_some_and(|f| {
+        RESONANT_FILTER_FIELDS
+            .iter()
+            .any(|&(a, b)| (a..b).contains(&f))
+    });
+    named || filter
+}
+
+/// The voice's `a16` fields (see [`voice_byte_modelled`]).
+const VOICE_ACCUM_BLOCKS: [&str; 1] = ["rate_block"];
+
+/// A resonant filter's modelled fields as `(name, raw bits)`.
+pub fn resonant_filter_bits(f: &ResonantFilter) -> Vec<(&'static str, u64)> {
+    let w = |x: i32| x as u32 as u64;
+    let mut out = vec![
+        ("step", w(f.step)),
+        ("step_now", w(f.step_now)),
+        ("q", w(f.q)),
+        ("q_copy", w(f.q_copy)),
+        ("fb_lo", w(f.fb_lo)),
+        ("fb_hi", w(f.fb_hi)),
+        ("fb", f.fb as u64),
+        ("mode", f.mode as u64),
+        ("mode_flag", f.mode_flag as u64),
+    ];
+    const POLES: [&str; 4] = ["left[0]", "left[1]", "left[2]", "left[3]"];
+    const POLES_R: [&str; 4] = ["right[0]", "right[1]", "right[2]", "right[3]"];
+    out.extend(POLES.iter().zip(f.left).map(|(&n, x)| (n, w(x))));
+    out.extend(POLES_R.iter().zip(f.right).map(|(&n, x)| (n, w(x))));
+    out.extend([
+        ("feedback_l", w(f.feedback_l)),
+        ("feedback_r", w(f.feedback_r)),
+        ("bypass", f.bypass as u64),
+        ("resonance", f.resonance.to_bits() as u64),
+        ("last_l", w(f.last_l)),
+        ("last_r", w(f.last_r)),
+        ("coef", w(f.coef)),
+        ("coef_set", w(f.coef_set)),
+        ("coef_target", w(f.coef_target)),
+        ("coef_level", f.coef_level.to_bits() as u64),
+        ("cutoff", f.cutoff.to_bits() as u64),
+    ]);
+    out
 }
 
 voice_layout! {
     0x000 w dir_step,
     0x004 w speed_step,
     0x008 w start_offset,
+    0x014 w live_delay,
+    0x01C w live_fade,
     0x024 w hold_len,
+    0x02C w live_l,
+    0x030 w live_r,
+    0x034 w live_new_l,
+    0x038 w live_new_r,
+    0x03C b crush_on,
+    0x040 w crush_l,
+    0x044 w crush_r,
     0x048 w pan_mode,
+    0x04C w sample_l,
+    0x050 w sample_r,
+    0x054 w loop_l,
+    0x058 w loop_r,
     0x05C w env,
+    0x060 w16 env_block,
+    0x0A0 w env_stage,
+    0x0B0 w16 phase_block,
+    0x0F0 w unk_0f0,
     0x0F8 w read_start,
     0x0FC w phase_inc,
     0x100 w phase,
+    0x110 w unk_110,
     0x128 w pan_centred,
     0x12C f pan,
     0x130 w gain_l,
@@ -508,6 +615,10 @@ voice_layout! {
     0x140 w unk_140,
     0x148 w len_frac,
     0x154 a frac_pos,
+    0x168 w crush_limit,
+    0x16C w crush_shift,
+    0x170 w crush_period,
+    0x174 w crush_period_req,
     0x178 w crush_count,
     0x17C f len_f,
     0x184 w len_req,
@@ -538,10 +649,17 @@ voice_layout! {
     0x1F8 b random_len,
     0x1F9 b sync_len,
     0x204 w trigger_mode,
+    0x254 w read_next,
+    0x258 w read_pos,
+    0x25C w loop_next,
+    0x260 w loop_pos,
+    0x264 w read_offset_now,
+    0x268 w read_offset,
     0x274 w state,
     0x278 b no_window,
     0x27A b index,
     0x27C w trigger_time,
+    0x30C w xfade_index,
     0x310 w fade_long,
     0x314 w fade_long_end,
     0x318 w fade_short,
@@ -560,13 +678,17 @@ voice_layout! {
     0x390 f phase_f,
     0x398 b started,
     0x39C w grain_samples,
+    0x3A0 w16 out_l,
+    0x3E0 w16 out_r,
     0x424 w window,
     0x428 w window_req,
     0x434 b releasing,
     0x435 b onset_hit,
     0x438 w onset_slot,
     0x43C w onset_time,
+    0x448 a rate_now,
     0x450 a rate,
+    0x458 a16 rate_block,
     0x4DC b filter_on,
     0x4DD b frac_rate,
     0x5B4 w rate_cap,

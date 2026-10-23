@@ -89,6 +89,6 @@ render `FUN_080B93DC` (`voice_render_080b93dc.c`). Offsets relative to the voice
 
 Record buffer: 0x180000 samples (≈32.8 s @ 48 kHz) circular; sample clock `DAT_11B00968` wraps at 86 400 000.
 
-Open: the inner sample loop of `FUN_080B93DC` (interpolation for fractional rates via ROM 40-bit helpers
-`0x0402287C/04020E98`), bit-crush (not yet located; candidates in the BLOCKS-D / ARP-D / SEQ-D step code),
-per-voice filter `0x11A07xxx`, and the exact meaning of `+0x280`.
+The render `FUN_080B93DC` (inner sample loop, fractional rates and their glide, loop cross-fade, edge fades,
+bit-crusher, per-voice filter variants, live path) is specified in `voice-render.md` (Task 11). Still open: the
+exact meaning of `+0x280`.

@@ -3,7 +3,9 @@
 //! from the difference of the first two, in saturating 1.31 arithmetic. The main process runs
 //! the global instance (audio obj+0x1190) on the effect signal after the reverb; each voice has
 //! one more (voice+0x4EC, Task 11). [`CutoffGlide`] is the control-tick glide that drives the
-//! global instance's cutoff from the Filter knob's target.
+//! global instance's cutoff from the Filter knob's target. [`ResonantFilter::process_voice`] is
+//! the voice render's own block process for the per-voice instance (re/findings/voice-render.md
+//! §6): two poles instead of four, selected by `mode_flag`, with `mode` choosing the output.
 
 use crate::chain::gains::step_toward;
 use crate::fixed::{abs_sat, add_sat, mul_fr_t, sub_sat, Fr32};
@@ -39,10 +41,17 @@ pub struct ResonantFilter {
     /// The four poles of the left channel (+0x58..+0x64) and of the right (+0x70..+0x7C).
     pub left: [Fr32; 4],
     pub right: [Fr32; 4],
+    /// The last sample's feedback term of the left and the right channel, written by the
+    /// per-voice resonant two-pole (+0x94, +0x98).
+    pub feedback_l: Fr32,
+    pub feedback_r: Fr32,
     /// Leave the signal and the poles unchanged (byte +0x9D, non-zero).
     pub bypass: bool,
     /// The resonance last given to [`Self::set_resonance`] (+0xA0).
     pub resonance: f32,
+    /// The last output of the per-voice plain two-pole, left and right (+0xA4, +0xA8).
+    pub last_l: Fr32,
+    pub last_r: Fr32,
     /// One-pole coefficient: the ramp's value (+0xB4), its target (+0xBC), and +0xB8, which the
     /// setters write with the target.
     pub coef: Fr32,
@@ -100,8 +109,12 @@ impl ResonantFilter {
             mode_flag: 0,
             left: [0; 4],
             right: [0; 4],
+            feedback_l: 0,
+            feedback_r: 0,
             bypass: false,
             resonance: 0.0,
+            last_l: 0,
+            last_r: 0,
             coef: 0x7FDF_3B64,
             coef_set: i32::MAX,
             coef_target: i32::MAX,
@@ -126,6 +139,78 @@ impl ResonantFilter {
             *xr = channel(&mut self.right, *xr, fb_lo, fb_hi, g);
         }
         self.coef = self.coef_target;
+    }
+
+    /// The voice render's block process for a voice's own filter (FUN_080B93DC,
+    /// 0x080B97B2-0x080B9A10; re/findings/voice-render.md §6). `mode_flag` selects the variant:
+    /// 0 a resonant two-pole (the first two poles of [`Self::process`], with the feedback) whose
+    /// output `mode` picks (0 low-pass, 1 `x - s1`, 2 `s0 - s1`, others leave the samples
+    /// unchanged); 1 a plain two-pole low-pass; other values do nothing, not even the step copy.
+    /// Bypassed, only the step copy is taken.
+    pub fn process_voice(&mut self, l: &mut [Fr32; 16], r: &mut [Fr32; 16]) {
+        if self.mode_flag > 1 {
+            return;
+        }
+        self.step_now = self.step;
+        if self.bypass {
+            return;
+        }
+        let target = self.coef_target;
+        let [mut l0, mut l1, ..] = self.left;
+        let [mut r0, mut r1, ..] = self.right;
+        let mut coef = self.coef;
+        if self.mode_flag == 1 {
+            for (xl, xr) in l.iter_mut().zip(r.iter_mut()) {
+                coef = self.voice_ramp(coef);
+                l0 = pole(l0, *xl, coef);
+                r0 = pole(r0, *xr, coef);
+                l1 = pole(l1, l0, coef);
+                r1 = pole(r1, r0, coef);
+                *xl = l1;
+                *xr = r1;
+            }
+            self.last_l = l1;
+            self.last_r = r1;
+        } else {
+            let (fb_lo, fb_hi, mode) = (self.fb_lo, self.fb_hi, self.mode);
+            let feedback = |d: Fr32| add_sat(mul_fr_t(fb_lo, d), mul_fr_t(fb_hi, d));
+            for (xl, xr) in l.iter_mut().zip(r.iter_mut()) {
+                coef = self.voice_ramp(coef);
+                let fr = feedback(sub_sat(r0, r1));
+                let fl = feedback(sub_sat(l0, l1));
+                r0 = add_sat(r0, mul_fr_t(coef, add_sat(fr, sub_sat(*xr, r0))));
+                l0 = add_sat(l0, mul_fr_t(coef, add_sat(fl, sub_sat(*xl, l0))));
+                r1 = pole(r1, r0, coef);
+                l1 = pole(l1, l0, coef);
+                (self.feedback_l, self.feedback_r) = (fl, fr);
+                match mode {
+                    0 => (*xl, *xr) = (l1, r1),
+                    1 => (*xl, *xr) = (sub_sat(*xl, l1), sub_sat(*xr, r1)),
+                    2 => (*xl, *xr) = (sub_sat(l0, l1), sub_sat(r0, r1)),
+                    _ => {}
+                }
+            }
+        }
+        self.left[..2].copy_from_slice(&[l0, l1]);
+        self.right[..2].copy_from_slice(&[r0, r1]);
+        self.coef = target;
+        self.coef_set = target;
+    }
+
+    /// One sample of the per-voice coefficient ramp: `coef` moves by `step_now` toward the
+    /// target without passing it, and while they differ the target is also stored in
+    /// `coef_set`.
+    fn voice_ramp(&mut self, coef: Fr32) -> Fr32 {
+        let target = self.coef_target;
+        if coef == target {
+            return coef;
+        }
+        self.coef_set = target;
+        if coef < target {
+            add_sat(coef, self.step_now).min(target)
+        } else {
+            sub_sat(coef, self.step_now).max(target)
+        }
     }
 
     /// FUN_11A078A8: the cutoff `c` (0..=1): coefficient `0.5^(8 (1 - c))`, from 2^-8 to 1,
@@ -318,5 +403,36 @@ mod tests {
             g.tick(0.9, &mut f);
         }
         assert_eq!((g.value, f.cutoff), (0.9, 0.9));
+    }
+
+    #[test]
+    fn voice_variants_pass_dc_and_pick_their_output() {
+        let mut f = ResonantFilter::new();
+        f.coef = 0x1000_0000;
+        f.coef_target = 0x1000_0000;
+        f.mode_flag = 1;
+        let x = 0x2000_0000;
+        for _ in 0..100 {
+            let (mut l, mut r) = ([x; 16], [-x; 16]);
+            f.process_voice(&mut l, &mut r);
+        }
+        let (mut l, mut r) = ([x; 16], [-x; 16]);
+        f.process_voice(&mut l, &mut r);
+        assert!((l[15] - x).abs() < 0x100 && (r[15] + x).abs() < 0x100);
+        assert_eq!((f.last_l, f.last_r), (l[15], r[15]));
+        assert_eq!(f.left[2..], [0, 0], "two poles only");
+        // The resonant variant's high-pass output of a settled DC input is about 0.
+        f.mode_flag = 0;
+        f.mode = 1;
+        let (mut l, mut r) = ([x; 16], [-x; 16]);
+        f.process_voice(&mut l, &mut r);
+        assert!(l[15].abs() < 0x100 && r[15].abs() < 0x100);
+        // Any other flag leaves everything alone, even the step copy.
+        f.mode_flag = 2;
+        f.step = 9;
+        let before = f.clone();
+        let (mut l, mut r) = ([x; 16], [x; 16]);
+        f.process_voice(&mut l, &mut r);
+        assert_eq!((f, l, r), (before, [x; 16], [x; 16]));
     }
 }

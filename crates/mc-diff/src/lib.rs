@@ -3,7 +3,8 @@
 //! - [`fixture`] builds (once, then from a disk cache) a machine with a preset loaded and warmed
 //!   up;
 //! - [`capture_calls`] records real calls of a firmware function during audio blocks: its
-//!   arguments and the memory it reads and writes, before and after the call;
+//!   arguments and the memory it reads and writes, before and after the call
+//!   ([`capture_calls_with`] can choose the memory from the machine state at the call);
 //! - [`capture_section`] does the same for a stretch of inline code between two addresses
 //!   ([`capture_section_with`] can also change the machine there, e.g. to inject input);
 //! - [`assert_words_eq`], [`read_i32s`] and [`region`] compare and decode what was captured;
@@ -226,6 +227,29 @@ pub fn capture_calls(
     nargs: usize,
     regions: impl Fn(&[u32]) -> Vec<(u32, u32)>,
     blocks: usize,
+    input: impl FnMut() -> [[i32; 2]; 16],
+    max_calls: usize,
+) -> anyhow::Result<Vec<CallRecord>> {
+    capture_calls_with(
+        m,
+        func,
+        nargs,
+        |_, args| regions(args),
+        blocks,
+        input,
+        max_calls,
+    )
+}
+
+/// [`capture_calls`] with regions that may also depend on the machine state at the call's
+/// entry (`regions(m, args)`), e.g. the part of a large buffer a call will read, found from the
+/// state it is called with.
+pub fn capture_calls_with(
+    m: &mut Machine,
+    func: u32,
+    nargs: usize,
+    regions: impl Fn(&Machine, &[u32]) -> Vec<(u32, u32)>,
+    blocks: usize,
     mut input: impl FnMut() -> [[i32; 2]; 16],
     max_calls: usize,
 ) -> anyhow::Result<Vec<CallRecord>> {
@@ -251,7 +275,7 @@ pub fn capture_calls(
                         _ => m.try_read_u32(m.reg(Reg::SP) + 12 + 4 * (i - 3)),
                     })
                     .collect::<Result<Vec<u32>, _>>()?;
-                let rs = regions(&args);
+                let rs = regions(m, &args);
                 let before = dump(m, &rs)?;
                 let ret = m.reg(Reg::RETS);
                 m.run_until(ret, BLOCK_BUDGET)

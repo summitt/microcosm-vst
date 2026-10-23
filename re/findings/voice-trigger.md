@@ -62,7 +62,7 @@ the draws of the trigger and its helpers. Not ported: every other caller.
 
 Called only by the render FUN_080B93DC: at 0x080B9FCC with `restart = 1` when the voice state
 (+0x274) is 0 (a grain was requested), and at 0x080BA278 when a grain ends in trigger mode 0 and
-its repeat count exceeds the lag (`restart` = whatever R2 holds there). `write_pos` is the
+its repeat count exceeds the lag (`restart` = R2 = 1 there too: `voice-render.md` §1). `write_pos` is the
 render's second argument (the record buffer's write position). Steps, in order (the order of the
 random draws matters):
 
@@ -281,7 +281,7 @@ pan to 0.5 (FUN_080B8898), everything else 0. The index byte +0x27A is set by th
   fade_short_end] (capped at 200) from `fade_short_end` on, into `env` (+0x5C). Those
   fades (lengths `fade_short` 200 and `fade_long` 400 set by this trigger) are Task 11's and
   depend on our guessed Kaiser semantics (β and the window family): a test against the HLE there
-  proves only that assumption.
+  proves only that assumption. Ported and pinned in Task 11: `voice-render.md` §5.
 - `sin_fr32` (medium) shapes window 4 and `gain_l`; `cos_fr32` (low) shapes `gain_r`. The
   soft-float ops are taken as IEEE single, round to nearest even (rom-routines.md).
 - Not modelled: the first-trigger latch (dead store), onset slots ≥ 32 (other than 0x473), a

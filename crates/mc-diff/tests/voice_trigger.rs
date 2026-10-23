@@ -12,8 +12,9 @@
 
 use bfin_emu::{audio, midi, Machine, Reg};
 use mc_diff::decode::{
-    decode_onset_history, decode_rng, decode_voice, voice_field_bits, ONSET_AGE, ONSET_POS,
-    ONSET_TIME, ONSET_VALID, RNG_STATE, RNG_STATE_LEN, VOICE_FIELDS, VOICE_LEN,
+    decode_onset_history, decode_rng, decode_voice, voice_byte_modelled, voice_field_bits,
+    ONSET_AGE, ONSET_POS, ONSET_TIME, ONSET_VALID, RNG_STATE, RNG_STATE_LEN, VOICE_FIELDS,
+    VOICE_LEN,
 };
 use mc_diff::{capture_calls, mosaic_a, noise_block, region};
 use mc_dsp::fixed::Fr32;
@@ -101,7 +102,7 @@ impl EngineView {
 fn assert_voice_eq(what: &str, call: usize, fw: &[u8], port: &Voice, untouched: &[u8]) {
     assert_fields_eq(what, call, fw, port);
     for i in 0..VOICE_LEN {
-        if !VOICE_FIELDS.iter().any(|&(_, a, b)| (a..b).contains(&i)) {
+        if !voice_byte_modelled(i) {
             assert_eq!(
                 fw[i], untouched[i],
                 "{what}, call {call}: unmodelled byte +{i:#x} changed"

@@ -53,6 +53,37 @@ pub fn neg_sat(a: Fr32) -> Fr32 {
     a.saturating_neg()
 }
 
+/// The 40-bit accumulator range (Blackfin `A0`/`A1`: 32-bit `.W` plus the 8-bit `.X`), as a
+/// sign-extended `i64`.
+const ACC_MAX: i64 = (1 << 39) - 1;
+const ACC_MIN: i64 = -(1 << 39);
+
+/// Sign-extends the low 40 bits of `v` (an accumulator loaded from `.W` and `.X`).
+#[inline]
+fn acc40(v: i64) -> i64 {
+    (v << 24) >> 24
+}
+
+/// `A0 += A1` on 40-bit accumulators, saturated to 40 bits (bfin_dspalu.sinc `accadd`:
+/// both operands sign-extended from 40 bits, the sum clamped by `sat40s`).
+#[inline]
+pub fn acc_add_sat(a: i64, b: i64) -> i64 {
+    (acc40(a) + acc40(b)).clamp(ACC_MIN, ACC_MAX)
+}
+
+/// `A0 -= A1` on 40-bit accumulators, saturated to 40 bits (bfin_dspalu.sinc `accsub`).
+#[inline]
+pub fn acc_sub_sat(a: i64, b: i64) -> i64 {
+    (acc40(a) - acc40(b)).clamp(ACC_MIN, ACC_MAX)
+}
+
+/// `A0 = -A0` on a 40-bit accumulator, saturated: `-(-2^39)` is `2^39 - 1`
+/// (bfin_dspalu.sinc `accneg`).
+#[inline]
+pub fn acc_neg_sat(a: i64) -> i64 {
+    (-acc40(a)).clamp(ACC_MIN, ACC_MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +153,21 @@ mod tests {
         assert_eq!(neg_sat(MAX), MIN + 1);
         assert_eq!(neg_sat(0), 0);
         assert_eq!(neg_sat(-5), 5);
+    }
+
+    #[test]
+    fn accumulator_ops_saturate_at_40_bits() {
+        let (amax, amin) = ((1i64 << 39) - 1, -(1i64 << 39));
+        assert_eq!(acc_add_sat(amax, 1), amax);
+        assert_eq!(acc_add_sat(amin, -1), amin);
+        assert_eq!(acc_add_sat(1 << 31, 1 << 31), 1 << 32);
+        assert_eq!(acc_sub_sat(amin, 1), amin);
+        assert_eq!(acc_sub_sat(amax, -1), amax);
+        assert_eq!(acc_sub_sat(3 << 31, 1 << 31), 1 << 32);
+        assert_eq!(acc_neg_sat(amin), amax);
+        assert_eq!(acc_neg_sat(5), -5);
+        // Only the low 40 bits of an operand count.
+        assert_eq!(acc_add_sat(1 << 40, 7), 7);
+        assert_eq!(acc_add_sat(0xFF_FFFF_FFFF, 0), -1);
     }
 }
