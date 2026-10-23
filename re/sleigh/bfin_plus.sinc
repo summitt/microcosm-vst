@@ -1,0 +1,108 @@
+# Blackfin+ (ADSP-BF70x) additions, from the ADSP-BF7xx Blackfin+ Processor
+# Programming Reference rev 1.0, Instruction Page Tables (Jump32, LdImm,
+# LdStAbs, LoopSetup). The 64-bit forms are: opcode word, IMM[31:16],
+# IMM[15:0], then a fourth word (dummy, or the LdStAbs fields).
+
+define token immlo(16) il=(0,15);
+define token tail(16)
+  t0_15=(0,15) tsz=(10,11) tw=(9,9) tz=(6,6)
+  tdr=(0,2) tpr=(0,2) tdl=(0,2) tdh=(0,2)
+;
+attach variables [ tdr ] [ R0 R1 R2 R3 R4 R5 R6 R7 ];
+attach variables [ tpr ] [ P0 P1 P2 P3 P4 P5 SP FP ];
+attach variables [ tdl ] [ R0.L R1.L R2.L R3.L R4.L R5.L R6.L R7.L ];
+attach variables [ tdh ] [ R0.H R1.H R2.H R3.H R4.H R5.H R6.H R7.H ];
+
+IMM32: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *[const]:4 val; }
+ABS32: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:4 val; }
+ABS16: val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:2 val; }
+ABS8:  val is x0_15; il [ val = (x0_15 << 16) | il; ] { export *:1 val; }
+REL32: dest is x0_15; il [ dest = inst_start + ((x0_15 << 16) | il); ] { export *:4 dest; }
+
+# ---- Jump32: C = bit 57 (w9), REL = bit 48 (w0) --------------------------------
+INSN:"JUMP.A" ABS32 is op=0xdc00; ABS32; t0_15 { goto ABS32; }
+INSN:"JUMP"   REL32 is op=0xdc01; REL32; t0_15 { goto REL32; }
+INSN:"CALL.A" ABS32 is op=0xde00; ABS32; t0_15 { RETS = inst_next; call ABS32; }
+INSN:"CALL"   REL32 is op=0xde01; REL32; t0_15 { RETS = inst_next; call REL32; }
+
+# ---- LdImm: 0xDA00 | GRP<<3 | REG ------------------------------------------------
+INSN:^psr "=" IMM32 is w6_15=0x368 & psr; IMM32; t0_15 { psr = IMM32; }
+INSN:"SP =" IMM32 is w6_15=0x368 & w0_5=14; IMM32; t0_15 { SP = IMM32; }
+INSN:"A0.X =" IMM32 is w6_15=0x368 & w0_5=32; IMM32; t0_15 { A0.X = IMM32:1; }
+INSN:"A1.X =" IMM32 is w6_15=0x368 & w0_5=34; IMM32; t0_15 { A1.X = IMM32:1; }
+INSN:"ASTAT =" IMM32 is w6_15=0x368 & w0_5=38; IMM32; t0_15 { local t:4 = IMM32; unpackastat(t); }
+
+# ---- LdStAbs: 0xD800; tail holds SZ, W, Z, REG ------------------------------------
+INSN:^tdr "= [" ABS32 "]" is op=0xd800; ABS32; tw=0 & tsz=0 & tz=0 & tdr { tdr = ABS32; }
+INSN:^tpr "= [" ABS32 "]" is op=0xd800; ABS32; tw=0 & tsz=0 & tz=1 & tpr { tpr = ABS32; }
+INSN:^tdr "= W[" ABS16 "] (Z)" is op=0xd800; ABS16; tw=0 & tsz=1 & tz=0 & tdr { tdr = zext(ABS16); }
+INSN:^tdr "= W[" ABS16 "] (X)" is op=0xd800; ABS16; tw=0 & tsz=1 & tz=1 & tdr { tdr = sext(ABS16); }
+INSN:^tdr "= B[" ABS8 "] (Z)" is op=0xd800; ABS8; tw=0 & tsz=2 & tz=0 & tdr { tdr = zext(ABS8); }
+INSN:^tdr "= B[" ABS8 "] (X)" is op=0xd800; ABS8; tw=0 & tsz=2 & tz=1 & tdr { tdr = sext(ABS8); }
+INSN:^tdl "= W[" ABS16 "]" is op=0xd800; ABS16; tw=0 & tsz=3 & tz=0 & tdl { tdl = ABS16; }
+INSN:^tdh "= W[" ABS16 "]" is op=0xd800; ABS16; tw=0 & tsz=3 & tz=1 & tdh { tdh = ABS16; }
+INSN:"[" ABS32 "] =" tdr is op=0xd800; ABS32; tw=1 & tsz=0 & tz=0 & tdr { ABS32 = tdr; }
+INSN:"[" ABS32 "] =" tpr is op=0xd800; ABS32; tw=1 & tsz=0 & tz=1 & tpr { ABS32 = tpr; }
+INSN:"W[" ABS16 "] =" tdr is op=0xd800; ABS16; tw=1 & tsz=1 & tz=0 & tdr { ABS16 = tdr:2; }
+INSN:"B[" ABS8 "] =" tdr is op=0xd800; ABS8; tw=1 & tsz=2 & tz=0 & tdr { ABS8 = tdr:1; }
+INSN:"W[" ABS16 "] =" tdh is op=0xd800; ABS16; tw=1 & tsz=3 & tz=1 & tdh { ABS16 = tdh; }
+
+# ---- LoopSetup additions (Rev 2.0) ------------------------------------------------
+# ROP=10: LSETUP (end) LC = uimm10; count = {SOFF[3:0], ext[15:10]}, 0 encodes -1.
+# LOP=01/10 with ROP=01/11: LSETUPZ / LSETUPLEZ (end) LC = Preg [>> 1]. Loop top is
+# the next instruction. The skip-if-zero entry check is not modelled.
+MARKN0: is w4=0; LENDA [ lbot0 = 1; ltop0 = inst_start + 4; globalset(LENDA, lbot0); globalset(LENDA, ltop0); ] { }
+MARKN1: is w4=1; LENDA [ lbot1 = 1; ltop1 = inst_start + 4; globalset(LENDA, lbot1); globalset(LENDA, ltop1); ] { }
+LCNT: val is w0_3; x10_15 [ val = (w0_3 << 6) | x10_15; ] { export *[const]:4 val; }
+
+INSN:"LSETUP" "("^LEND^") LC0 =" LCNT is (w7_15=0x1c1 & w5_6=2 & w4=0; LEND) & LCNT & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = LCNT; }
+INSN:"LSETUP" "("^LEND^") LC1 =" LCNT is (w7_15=0x1c1 & w5_6=2 & w4=1; LEND) & LCNT & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = LCNT; }
+LZK: "LSETUPZ" is x10_11=1 { }
+LZK: "LSETUPLEZ" is x10_11=2 { }
+INSN:LZK "("^LEND^") LC0 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=0; x15=0 & LZK & LEND & xpr12) & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = xpr12; }
+INSN:LZK "("^LEND^") LC1 =" xpr12 is (w7_15=0x1c1 & w5_6=1 & w4=1; x15=0 & LZK & LEND & xpr12) & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = xpr12; }
+INSN:LZK "("^LEND^") LC0 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=0; x15=0 & LZK & LEND & xpr12) & MARKN0 { LT0 = inst_start + 4; LB0 = LEND; LC0 = xpr12 >> 1; }
+INSN:LZK "("^LEND^") LC1 =" xpr12 ">> 0x1" is (w7_15=0x1c1 & w5_6=3 & w4=1; x15=0 & LZK & LEND & xpr12) & MARKN1 { LT1 = inst_start + 4; LB1 = LEND; LC1 = xpr12 >> 1; }
+
+# ---- CC2Dreg OPC=10 (Rev 2.0): Dreg = !CC ------------------------------------------
+INSN:^dr0 "= !CC" is op>=0x0210 & op<=0x0217 & dr0 { dr0 = zext(CC == 0); }
+
+# ---- Dsp32Mult Mult32 (Rev 2.1): Dreg = Dreg * Dreg, OP1=01 OP0=00 MM=1 P=0 W1=0 W0=1
+# MMOD uses the M32MMOD1 table. Saturation corner cases are not modelled.
+M32OPT: ""          is w5_8=0 { }
+M32OPT: " (T)"      is w5_8=1 { }
+M32OPT: " (IS)"     is w5_8=2 { }
+M32OPT: " (IS,NS)"  is w5_8=3 { }
+M32OPT: " (TFU)"    is w5_8=5 { }
+M32OPT: " (IU)"     is w5_8=6 { }
+M32OPT: " (IU,NS)"  is w5_8=7 { }
+M32OPT: " (M,T)"    is w5_8=9 { }
+M32OPT: " (M,IS)"   is w5_8=10 { }
+M32OPT: " (M,IS,NS)" is w5_8=11 { }
+
+M32RES: is (w5_8=2 | w5_8=3 | w5_8=6 | w5_8=7 | w5_8=10 | w5_8=11); xdr3 & xdr0 { local r:4 = xdr3 * xdr0; export r; }
+M32RES: is (w5_8=0 | w5_8=1 | w5_8=9); xdr3 & xdr0 { local p:8 = sext(xdr3) * sext(xdr0); p = p s>> 31; local r:4 = p:4; export r; }
+M32RES: is w5_8=5; xdr3 & xdr0 { local p:8 = zext(xdr3) * zext(xdr0); p = p >> 32; local r:4 = p:4; export r; }
+
+DSP: xdr6 "=" xdr3 "*" xdr0^M32OPT is (w12_15=0xc & w9_10=1 & w4=1 & w3=0 & w2=0 & w0_1=1 & M32OPT; x13=1 & x11_12=0 & xdr6 & xdr3 & xdr0) & M32RES {
+  xdr6 = M32RES;
+}
+
+# ---- ROM sparse-switch helper (BF70x ROM 0x04022A84) ---------------------------------
+# Observed use: P0 = table {n, key[n], default, target[n]}, R0 = key, then JUMP.A 0x04022A84.
+# Modelled as the table lookup followed by an indirect branch so jump tables can be recovered.
+INSN:"JUMP.A 0x4022a84 (SWITCH R0, [P0])" is op=0xdc00; x0_15=0x0402; il=0x2a84; t0_15 {
+  local n:4 = *:4 P0;
+  local i:4 = 0;
+  local t:4 = *:4 (P0 + 4 + n * 4);
+<loop>
+  if (i >= n) goto <done>;
+  local k:4 = *:4 (P0 + 4 + i * 4);
+  if (k == R0) goto <hit>;
+  i = i + 1;
+  goto <loop>;
+<hit>
+  t = *:4 (P0 + 8 + n * 4 + i * 4);
+<done>
+  goto [t];
+}
