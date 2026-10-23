@@ -209,31 +209,53 @@ prefixed with `@<seconds>:`. The default is `@0:`.
 
 **Channel.** Everything is sent on MIDI channel 1 (status 0xB0/0xC0) through `midi::send`.
 
-**Pre-roll (review fix 1).** When the list has a `pc` event, mc-ref does the following unless
-`--no-preroll` is given:
+**Pre-roll (review fix 1, made unconditional in the final review fix).** Unless
+`--no-preroll` is given, mc-ref does the following whether or not the list has a `pc` event:
 1. After boot and engage, it sends the events scheduled for block 0. A PC among them replaces the
-   target of the pending power-up load (§2 step 2).
-2. It runs silent pre-roll blocks until `midi::preset_load_pending` (app+0x335) clears. These
-   blocks are not written to the output. There is at most 9 000 blocks; beyond that it is an
-   error.
-3. It prints `pre-roll: N silent blocks (… s …); preset P loaded` to stderr, where P comes from
-   `midi::loaded_preset`, i.e. app+0x310.
-4. Only then does input sample 0 go in, so the requested preset is already loaded at output
-   sample 0.
+   target of the pending power-up load (§2 step 2); CCs there set their knobs before the gains
+   are checked.
+2. It runs silent pre-roll blocks until `midi::preset_load_pending` (app+0x335) has cleared
+   **and** `audio::gains_settled` holds: every gain ramp the callback advances (dry gain obj+0x1D8
+   at its target, wet obj+0x18C, the preset-load fade gains obj+0x170 / obj+0x17C, the engine
+   output gain 0x08006450+0x120) has reached its target. These blocks are not written to the
+   output. There are at most 9 000 blocks; beyond that it is an error.
+3. It prints `pre-roll: N silent blocks (… s …) until the power-up preset load completed and the
+   gains settled; preset P loaded` to stderr. P is `midi::loaded_preset`, app+0x310: the
+   descriptor index FUN_080DCE78 writes when the load is performed (not the requested index
+   app+0x324).
+4. Only then does input sample 0 go in, so the preset is loaded and the output is at its steady
+   gain from output sample 0. Without a `pc`, that is the power-up preset 20.
 
-The pre-roll is deterministic: about 5 910 blocks (1.97 s) after boot when engaged. It deviates
-from "apply the @0 PC right after pre-roll" on purpose: a PC sent after the power-up load would
-start a fresh load of about 0.25 s, so the preset would not be in place at output sample 0.
+Observed: the gains settle by block ~5 000 after boot (the engine output gain ramps up last), so
+the pre-roll ends when the load completes, at 5 910 blocks (1.97 s) when engaged, with or without
+a `pc`, and also with `--no-engage`. It deviates from "apply the @0 PC right after pre-roll" on
+purpose: a PC sent after the power-up load would start a fresh load of about 0.25 s, so the
+preset would not be in place at output sample 0.
+
+**Input channels.** A stereo input is summed to mono, (L + R) / 2 (controller ruling 17), because
+the firmware's mono input mode reads only the second word of each frame (audio-io.md).
+
+**Skipped blocks.** If the firmware's audio callback does not run for a block (muted or audio
+disabled; `audio::process_block_checked` returns `None`), the block is silent and mc-ref prints
+`warning: the firmware's audio callback did not run for N of M blocks …` to stderr. No render
+observed so far triggers it.
 
 Tests:
 - `preset_render_is_audible`: stderr says preset 20 loaded, and the output is wet, stereo audio.
+- `no_midi_render_starts_with_preset_loaded_and_full_dry`: no `--midi`; preset 20 loaded and the
+  output is the full-gain, inverted, 17-sample-late input from the start.
 - `no_preroll_disables_preroll`.
+- `stereo_is_summed_to_mono`; `render::tests::counts_blocks_without_callback`.
 
 `mc-ref render --help` describes the power-up state:
-- without `--midi`, the output is the dry signal, fading in over the first 0.5 s;
+- without `--midi`, the output is the dry signal at full gain from the start (the pre-roll
+  waits out the 0.5 s dry fade-in; ~~fading in over the first 0.5 s~~ was the behaviour before
+  the pre-roll was made unconditional);
 - with `--no-engage`, the output is silent;
-- an effect needs `cc:9=…` (Mix towards wet), knob CCs, and a `pc`. With the pre-roll, the preset
-  is already loaded when the input starts.
+- an effect needs `cc:9=…` (Mix towards wet) and knob CCs, plus a `pc` for a preset other than
+  the power-up preset 20. With the pre-roll, the preset is already loaded when the input starts;
+- the input is summed to mono, the firmware inverts the output polarity, and the word -> jack
+  mapping is CONFIDENCE low.
 
 ## 5. Wet path: first evidence
 

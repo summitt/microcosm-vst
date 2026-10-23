@@ -48,7 +48,7 @@ fn plucks(secs: f32, gain: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Mix fully dry (the firmware's dry gain fades in over the first 0.5 s).
+/// Mix fully dry (also the power-up value; the pre-roll waits out the dry gain's fade-in).
 const DRY: &[&str] = &["--midi", "cc:9=0", "--tail-secs", "0.25"];
 
 /// Silent input gives exactly silent output (no dither, noise or DC), with the input length
@@ -128,6 +128,9 @@ fn help_explains_power_up_state() {
     assert!(help.contains("Power-up state"), "{help}");
     assert!(help.contains("--midi"));
     assert!(help.contains("--no-preroll") && help.contains("pre-roll"));
+    assert!(help.contains("summed to mono"), "{help}");
+    assert!(help.contains("polarity"), "{help}");
+    assert!(help.contains("CONFIDENCE low"), "{help}");
 }
 
 /// Two renders of an audible input are byte-identical.
@@ -203,6 +206,71 @@ fn no_preroll_disables_preroll() {
     let err = String::from_utf8_lossy(&r.stderr);
     assert!(r.status.success(), "{err}");
     assert!(!err.contains("pre-roll"), "{err}");
+}
+
+/// Without any `--midi`, the pre-roll still runs: the power-up load of preset 20 has completed
+/// and the dry gain's 0.5 s fade-in has settled before input sample 0, so the output is the
+/// full-gain (inverted, 17-sample-late) dry signal from the start: no silence or fade beyond
+/// the firmware's own latency.
+#[test]
+fn no_midi_render_starts_with_preset_loaded_and_full_dry() {
+    let d = tempfile::tempdir().unwrap();
+    let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
+    let x = plucks(0.25, 0.5);
+    write_wav(&i, 48_000, 1, &x);
+    let r = render(&i, &o, &["--tail-secs", "0"]);
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success(), "{err}");
+    assert!(
+        err.contains("pre-roll: ") && err.contains("preset 20 loaded"),
+        "{err}"
+    );
+    let s = read_wav(&o).1;
+    let out: Vec<f32> = s.chunks(2).map(|f| f[1]).collect();
+    let first = out.iter().position(|v| *v != 0.0).unwrap();
+    assert!(first <= 18, "silent until sample {first}");
+    let n = 4_800;
+    let corr: f32 = (0..n).map(|k| x[k] * out[k + 17]).sum();
+    let energy: f32 = (0..n).map(|k| x[k].powi(2)).sum();
+    assert!(
+        corr < -0.95 * energy,
+        "not full-gain -input from the start: {corr} vs {energy}"
+    );
+}
+
+/// Stereo input is summed to mono as (L + R) / 2 and fed to the firmware's mono input: L = x,
+/// R = 0 renders exactly like a mono file of x / 2 (and so does L = 0, R = x).
+#[test]
+fn stereo_is_summed_to_mono() {
+    let d = tempfile::tempdir().unwrap();
+    let x = plucks(0.5, 0.8);
+    let mono = d.path().join("mono.wav");
+    write_wav(
+        &mono,
+        48_000,
+        1,
+        &x.iter().map(|v| v / 2.0).collect::<Vec<_>>(),
+    );
+    let om = d.path().join("om.wav");
+    let r = render(&mono, &om, DRY);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let want = std::fs::read(&om).unwrap();
+    assert!(read_wav(&om).1.iter().any(|v| v.abs() > 0.1), "inaudible");
+    for (name, left) in [("left", true), ("right", false)] {
+        let st = d.path().join(format!("{name}.wav"));
+        let frames: Vec<f32> = x
+            .iter()
+            .flat_map(|&v| if left { [v, 0.0] } else { [0.0, v] })
+            .collect();
+        write_wav(&st, 48_000, 2, &frames);
+        let os = d.path().join(format!("o{name}.wav"));
+        let r = render(&st, &os, DRY);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(
+            std::fs::read(&os).unwrap() == want,
+            "{name}-only stereo != mono x/2"
+        );
+    }
 }
 
 /// Run in release: `cargo test --release -p mc-ref -- --ignored`

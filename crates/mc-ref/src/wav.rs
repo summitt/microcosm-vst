@@ -16,8 +16,11 @@ pub fn q31_to_f32(x: i32) -> f32 {
     (f64::from(x) / 2_147_483_648.0) as f32
 }
 
-/// Reads a mono or stereo 48 kHz WAV as stereo frames (mono is duplicated to both channels).
-pub fn read_stereo(path: &Path) -> Result<Vec<[f32; 2]>> {
+/// Reads a mono or stereo 48 kHz WAV as mono samples: a stereo frame becomes (L + R) / 2
+/// (controller ruling 17), a mono sample is taken as is. The firmware's mono input mode uses only
+/// the second input word of each frame (re/findings/audio-io.md), so a stereo file's channels
+/// cannot be fed separately.
+pub fn read_mono(path: &Path) -> Result<Vec<f32>> {
     let mut r =
         hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
     let spec = r.spec();
@@ -40,8 +43,13 @@ pub fn read_stereo(path: &Path) -> Result<Vec<[f32; 2]>> {
         }
     };
     match spec.channels {
-        1 => Ok(samples.iter().map(|&s| [s, s]).collect()),
-        2 => Ok(samples.as_chunks::<2>().0.to_vec()),
+        1 => Ok(samples),
+        2 => Ok(samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, r]| (l + r) / 2.0)
+            .collect()),
         n => bail!("unsupported channel count {n}; need mono or stereo"),
     }
 }
@@ -75,28 +83,40 @@ mod tests {
         assert_eq!(f32_to_q31(f32::NAN), 0);
     }
 
-    /// A mono file feeds the same sample to both channels of every frame (the firmware's mono
-    /// input mode uses only the second word, so the CLI's dry-path tests cannot see this).
-    #[test]
-    fn mono_is_duplicated_to_both_channels() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("mono.wav");
+    fn write(p: &Path, channels: u16, samples: &[i16]) {
         let spec = hound::WavSpec {
-            channels: 1,
+            channels,
             sample_rate: SAMPLE_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
-        let mut w = hound::WavWriter::create(&p, spec).unwrap();
-        for v in [0i16, 16_384, -32_768, 123] {
+        let mut w = hound::WavWriter::create(p, spec).unwrap();
+        for &v in samples {
             w.write_sample(v).unwrap();
         }
         w.finalize().unwrap();
-        let f = read_stereo(&p).unwrap();
-        assert_eq!(
-            f,
-            [[0.0, 0.0], [0.5, 0.5], [-1.0, -1.0], [123.0 / 32_768.0; 2]]
+    }
+
+    /// A mono file is read as is.
+    #[test]
+    fn mono_is_read_as_is() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("mono.wav");
+        write(&p, 1, &[0, 16_384, -32_768, 123]);
+        assert_eq!(read_mono(&p).unwrap(), [0.0, 0.5, -1.0, 123.0 / 32_768.0]);
+    }
+
+    /// A stereo frame is summed to (L + R) / 2.
+    #[test]
+    fn stereo_is_summed_to_mono() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("stereo.wav");
+        write(
+            &p,
+            2,
+            &[16_384, 0, 0, -16_384, 16_384, 16_384, -32_768, -32_768],
         );
+        assert_eq!(read_mono(&p).unwrap(), [0.25, -0.25, 0.5, -1.0]);
     }
 
     #[test]
