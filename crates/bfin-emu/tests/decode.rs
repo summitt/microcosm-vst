@@ -384,3 +384,79 @@ fn firmware_decodes_like_ghidra() {
         bad[..bad.len().min(20)].join("\n")
     );
 }
+
+/// Silicon services a loop unit at an instruction only while PC == LBn; the decoder's loop-bottom
+/// mark (globalset by LSETUP) is never removed. Program: `LSETUP (0x04, 0x08) LC0 = P0 (5);
+/// 0x04: JUMP.S 0x0C` exits the loop at once with LC0 = 5; `0x0C: LSETUP (0x10, 0x12) LC0` moves
+/// LB0 (LC0 unchanged); `0x10: JUMP.S 0x08` reaches the old bottom `0x08: <bottom>`, which must
+/// run once and fall through to 0x0A (not loop back to LT0 = 0x10).
+#[test]
+fn stale_loop_bottom_mark_is_ignored() {
+    let mut m = Machine::load_elf(elf()).unwrap();
+    // bottom = R2 += 1, and bottom = CALL (P3) to `R2 += 1; RTS` at +0x20
+    for (base, bottom) in [(0x0800_5000u32, 0x0063u16), (0x0800_4000, 0x640A)] {
+        #[rustfmt::skip]
+        let mut words = vec![
+            0xE0A2, 0x0004, // 0x00 LSETUP (0x04, 0x08) LC0 = P0
+            0x2004,         // 0x04 JUMP.S 0x0C
+            0x0000,         // 0x06 NOP
+            bottom,         // 0x08 old loop bottom
+            0x2000,         // 0x0A JUMP.S 0 (end)
+            0xE082, 0x0003, // 0x0C LSETUP (0x10, 0x12) LC0
+            0x2FFC,         // 0x10 JUMP.S 0x08
+            0x0000,         // 0x12 NOP
+        ];
+        words.resize(16, 0);
+        words.extend([0x640A, 0x0010]); // 0x20: R2 += 1; RTS
+        m.set_reg(Reg::P(0), 5);
+        m.set_reg(Reg::P(3), base + 0x20);
+        m.set_reg(Reg::R(2), 0);
+        run_words(&mut m, base, &words, base + 0x0A);
+        assert_eq!(
+            m.disasm(base + 0x0C).unwrap().0,
+            format!("LSETUP ({:#x},{:#x}) LC0", base + 0x10, base + 0x12)
+        );
+        assert_eq!(
+            m.reg(Reg::R(2)),
+            1,
+            "bottom {bottom:#06x}: looped back at a stale mark"
+        );
+        assert_eq!(
+            m.reg(Reg::LC0),
+            5,
+            "bottom {bottom:#06x}: LC0 serviced at a stale mark"
+        );
+    }
+}
+
+/// A zero-trip inner LSETUPZ whose bottom is shared with loop 0: the inner loop is skipped (its
+/// bottom does not run) and Loop Unit 0 is still serviced at that bottom, so the outer loop
+/// iterates. Program: `LSETUP (0x04, 0x0A) LC0 = P0 (2); 0x04: R1 += 1;
+/// 0x06: LSETUPZ (0x0A) LC1 = P1; 0x0A: R2 += 1 (shared bottom); 0x0C: end`.
+#[test]
+fn zero_trip_inner_loop_at_shared_bottom_services_lc0() {
+    let mut m = Machine::load_elf(elf()).unwrap();
+    for (base, p1, expect) in [
+        (0x0800_4000u32, 0u32, (2u32, 0u32)),
+        (0x0800_5000, 3, (2, 6)),
+    ] {
+        m.set_reg(Reg::P(0), 2);
+        m.set_reg(Reg::P(1), p1);
+        m.set_reg(Reg::R(1), 0);
+        m.set_reg(Reg::R(2), 0);
+        #[rustfmt::skip]
+        let words = [
+            0xE0A2, 0x0005, // 0x00 LSETUP (0x04, 0x0A) LC0 = P0
+            0x6409,         // 0x04 R1 += 1
+            0xE0B2, 0x1402, // 0x06 LSETUPZ (0x0A) LC1 = P1
+            0x640A,         // 0x0A R2 += 1
+        ];
+        run_words(&mut m, base, &words, base + 0x0C);
+        assert_eq!(
+            m.disasm(base + 6).unwrap().0,
+            format!("LSETUPZ ({:#x}) LC1 = P1", base + 0x0A)
+        );
+        assert_eq!((m.reg(Reg::R(1)), m.reg(Reg::R(2))), expect, "P1 = {p1}");
+        assert_eq!((m.reg(Reg::LC0), m.reg(Reg::LC1)), (0, 0));
+    }
+}

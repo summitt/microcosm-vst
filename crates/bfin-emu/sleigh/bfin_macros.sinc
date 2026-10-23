@@ -96,22 +96,27 @@ macro dagsub(i, source, b, l, modify) {
 # on return, so the loop counter is updated here (the root loop constructors never run after a
 # call). Same priority as bfin_loop.sinc: LC1 (inner) first, LC0 only if LC1 does not loop.
 callret: is lbot0=0 & lbot1=0 { local r:4 = inst_next; export r; }
+# As in bfin_loop.sinc, a unit is serviced only while LBn == inst_start (stale marks ignored).
 callret: is lbot0=1 & lbot1=0 {
-  local more:1 = LC0 > 1;
-  LC0 = LC0 - zext(LC0 != 0);
+  local at0:1 = LB0 == inst_start;
+  local more:1 = at0 && (LC0 > 1);
+  LC0 = LC0 - zext(at0 && (LC0 != 0));
   local r:4 = zext(more) * LT0 + zext(!more) * inst_next;
   export r;
 }
 callret: is lbot0=0 & lbot1=1 {
-  local more:1 = LC1 > 1;
-  LC1 = LC1 - zext(LC1 != 0);
+  local at1:1 = LB1 == inst_start;
+  local more:1 = at1 && (LC1 > 1);
+  LC1 = LC1 - zext(at1 && (LC1 != 0));
   local r:4 = zext(more) * LT1 + zext(!more) * inst_next;
   export r;
 }
 callret: is lbot0=1 & lbot1=1 {
-  local more1:1 = LC1 > 1;
-  LC1 = LC1 - zext(LC1 != 0);
-  local outer:1 = !more1;
+  local at0:1 = LB0 == inst_start;
+  local at1:1 = LB1 == inst_start;
+  local more1:1 = at1 && (LC1 > 1);
+  LC1 = LC1 - zext(at1 && (LC1 != 0));
+  local outer:1 = at0 && !more1;
   local more0:1 = outer && (LC0 > 1);
   LC0 = LC0 - zext(outer && (LC0 != 0));
   local r:4 = zext(more1) * LT1 + zext(more0) * LT0 + zext(!(more0 || more1)) * inst_next;

@@ -87,9 +87,17 @@ The spec marks a loop bottom with the context bits `lbot0`/`lbot1`, which LSETUP
 registers, as the hardware defines a loop bottom: `lbot0 = (PC == LB0)`, `lbot1 = (PC == LB1)`,
 `par = 0`.
 
-This rule is not a copy of icicle's mechanism. It is the hardware rule, and it differs from
-icicle's when a stale icicle mark is left at an address that is no longer LB0/LB1 while LC0/LC1
-is non-zero. No such case occurs in this block: the two emulators agree. Control run: without
+This rule is not a copy of icicle's mechanism. It is the hardware rule, and it differed from
+icicle's when a stale icicle mark was left at an address that is no longer LB0/LB1 while LC0/LC1
+is non-zero. No such case occurs in this block: the two emulators agree.
+
+**Final review fix:** bfin-emu now applies the hardware rule too. The loop-bottom root
+constructors (`bfin_loop.sinc`) and `callret` (`bfin_macros.sinc`) service Loop Unit n only if
+`LBn == inst_start`, so an icicle mark whose LBn has moved does nothing (`decode.rs`
+`stale_loop_bottom_mark_is_ignored`). The zero-trip skip of an inner LSETUPZ at a bottom shared
+with loop 0 now falls into LC0 servicing (`zero_trip_inner_loop_at_shared_bottom_services_lc0`).
+Re-run after the change (output below, unchanged: 31 572 instructions on both sides); mc-ref
+renders before and after are byte-identical. Control run: without
 the per-instruction context, Ghidra runs only 22 155 instructions instead of 31 572, because
 loops end after one pass.
 
@@ -150,7 +158,7 @@ Command, with the Ghidra install at the default path
 cargo test -p bfin-emu --test differential -- --ignored --nocapture
 ```
 
-Output (2026-10-23):
+Output (2026-10-23; identical before and after the final review fix):
 
 ```
 bfin-emu: 31572 instructions
