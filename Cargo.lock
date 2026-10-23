@@ -725,6 +725,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-plugin"
+version = "0.1.0"
+dependencies = [
+ "mc-dsp",
+]
+
+[[package]]
 name = "mc-ref"
 version = "0.1.0"
 dependencies = [
