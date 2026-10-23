@@ -1,0 +1,22 @@
+use icicle_vm::VmExit;
+
+/// Why execution stopped abnormally.
+#[derive(Debug, thiserror::Error)]
+pub enum EmuError {
+    /// The instruction budget ran out; `pc` is where execution would resume.
+    #[error("budget exhausted after {executed} instructions at {pc:#010x}")]
+    Budget { pc: u32, executed: u64 },
+    /// Control entered the boot ROM at `target` and no HLE handler is registered.
+    /// `pc` is the call site (last executed instruction).
+    #[error("unimplemented ROM function {target:#010x} (called from {pc:#010x})")]
+    UnimplementedRom { pc: u32, target: u32 },
+    #[error("read of unmapped memory {addr:#010x} at {pc:#010x}")]
+    UnmappedRead { pc: u32, addr: u32 },
+    #[error("write to unmapped memory {addr:#010x} at {pc:#010x}")]
+    UnmappedWrite { pc: u32, addr: u32 },
+    #[error("undecodable instruction at {pc:#010x}")]
+    Decode { pc: u32 },
+    /// Any other VM stop (unimplemented user op, halt, ...), with the raw exit.
+    #[error("emulator stopped at {pc:#010x}: {exit:?}")]
+    Exit { pc: u32, exit: VmExit },
+}

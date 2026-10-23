@@ -5,23 +5,18 @@ use anyhow::{anyhow, Context};
 use icicle_cpu::mem::perm;
 use icicle_vm::{Vm, VmExit};
 
+use crate::error::EmuError;
 use crate::reg::{Reg, ASTAT_BITS, ASTAT_RSV_MASK};
 
 /// Longest Blackfin+ instruction (64-bit forms and multi-issue packets).
 const MAX_INSN_BYTES: usize = 8;
 
-/// Why a single step did not complete normally.
-#[derive(Debug, thiserror::Error)]
-pub enum EmuError {
-    #[error("emulator stopped at {pc:#010x}: {exit:?}")]
-    Exit { pc: u32, exit: VmExit },
-}
-
 /// A Blackfin+ core with the firmware ELF loaded.
 pub struct Machine {
     // RefCell: icicle's memory and register reads take `&mut` (TLB and
     // register-handler bookkeeping) but are logically read-only.
-    vm: RefCell<Vm>,
+    pub(crate) vm: RefCell<Vm>,
+    pub(crate) rom: crate::call::RomTable,
 }
 
 impl Machine {
@@ -34,6 +29,7 @@ impl Machine {
         vm.cpu.write_pc(entry.into());
         Ok(Machine {
             vm: RefCell::new(vm),
+            rom: Default::default(),
         })
     }
 

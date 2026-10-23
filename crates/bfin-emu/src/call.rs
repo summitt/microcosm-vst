@@ -1,0 +1,144 @@
+//! Memory access helpers, ROM trapping and the Blackfin function-call harness.
+
+use std::collections::HashMap;
+
+use icicle_cpu::mem::perm;
+use icicle_cpu::ExceptionCode;
+use icicle_vm::VmExit;
+
+use crate::error::EmuError;
+use crate::machine::Machine;
+use crate::reg::Reg;
+
+/// Return-address sentinel: unmapped, so reaching it means the callee returned.
+pub(crate) const RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
+/// Boot-ROM range (deliberately unmapped; entry is trapped).
+const ROM: std::ops::Range<u32> = 0x0400_0000..0x0408_0000;
+/// Top of L1 scratch; default stack when the caller has not set SP.
+const STACK_TOP: u32 = 0x11B0_2000 - 64;
+/// Blackfin ABI: 12-byte argument save area below the stack arguments.
+const ARG_SAVE_AREA: u32 = 12;
+
+/// High-level emulation of a ROM function: reads args from R0-R2/stack, sets R0.
+/// The trap returns to RETS afterwards.
+pub type RomFn = fn(&mut Machine) -> Result<(), EmuError>;
+pub(crate) type RomTable = HashMap<u32, RomFn>;
+
+impl Machine {
+    pub fn hook_rom(&mut self, addr: u32, f: RomFn) {
+        self.rom.insert(addr, f);
+    }
+
+    pub fn insn_count(&self) -> u64 {
+        self.vm.borrow().cpu.icount
+    }
+
+    /// Reads one byte. Panics on unmapped memory (host-side misuse).
+    pub fn read_u8(&self, a: u32) -> u8 {
+        self.read_bytes(a, 1)[0]
+    }
+
+    pub fn read_u32(&self, a: u32) -> u32 {
+        u32::from_le_bytes(self.read_bytes(a, 4).try_into().unwrap())
+    }
+
+    pub fn write_u32(&mut self, a: u32, v: u32) {
+        self.write_bytes(a, &v.to_le_bytes());
+    }
+
+    pub fn read_bytes(&self, a: u32, n: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; n];
+        self.vm
+            .borrow_mut()
+            .cpu
+            .mem
+            .read_bytes(a.into(), &mut buf, perm::NONE)
+            .unwrap_or_else(|e| panic!("read of {n} bytes at {a:#010x} failed: {e:?}"));
+        buf
+    }
+
+    pub fn write_bytes(&mut self, a: u32, b: &[u8]) {
+        self.vm
+            .get_mut()
+            .cpu
+            .mem
+            .write_bytes(a.into(), b, perm::NONE)
+            .unwrap_or_else(|e| panic!("write of {} bytes at {a:#010x} failed: {e:?}", b.len()));
+    }
+
+    /// Calls `func` with the Blackfin ABI and runs until it returns to the
+    /// sentinel, returning R0. At most `budget` instructions are executed.
+    pub fn call(&mut self, func: u32, args: &[u32], budget: u64) -> Result<u32, EmuError> {
+        if self.reg(Reg::SP) == 0 {
+            self.set_reg(Reg::SP, STACK_TOP);
+        }
+        let saved_sp = self.reg(Reg::SP);
+        let extra = args.get(3..).unwrap_or(&[]);
+        let sp = (saved_sp - ARG_SAVE_AREA - 4 * extra.len() as u32) & !3;
+        for (i, v) in extra.iter().enumerate() {
+            self.write_u32(sp + ARG_SAVE_AREA + 4 * i as u32, *v);
+        }
+        for (i, v) in args.iter().take(3).enumerate() {
+            self.set_reg(Reg::R(i as u8), *v);
+        }
+        self.set_reg(Reg::SP, sp);
+        self.set_reg(Reg::RETS, RETURN_SENTINEL);
+        self.set_pc(func);
+        let result = self.run_until_return(budget);
+        self.set_reg(Reg::SP, saved_sp);
+        result.map(|()| self.reg(Reg::R(0)))
+    }
+
+    fn run_until_return(&mut self, budget: u64) -> Result<(), EmuError> {
+        let start = self.insn_count();
+        let mut last_pc = RETURN_SENTINEL;
+        loop {
+            let pc = self.pc();
+            if pc == RETURN_SENTINEL {
+                return Ok(());
+            }
+            if ROM.contains(&pc) {
+                let f = *self.rom.get(&pc).ok_or(EmuError::UnimplementedRom {
+                    pc: last_pc,
+                    target: pc,
+                })?;
+                f(self)?;
+                let rets = self.reg(Reg::RETS);
+                self.set_pc(rets);
+                continue;
+            }
+            let executed = self.insn_count() - start;
+            if executed >= budget {
+                return Err(EmuError::Budget { pc, executed });
+            }
+            last_pc = pc;
+            self.step_raw()?;
+        }
+    }
+
+    /// One instruction with VM exits mapped to typed errors.
+    fn step_raw(&mut self) -> Result<(), EmuError> {
+        let vm = self.vm.get_mut();
+        let pc = vm.cpu.read_pc() as u32;
+        match vm.step(1) {
+            VmExit::InstructionLimit => Ok(()),
+            VmExit::UnhandledException((code, value)) => {
+                let addr = value as u32;
+                Err(match code {
+                    ExceptionCode::ReadUnmapped | ExceptionCode::ReadPerm => {
+                        EmuError::UnmappedRead { pc, addr }
+                    }
+                    ExceptionCode::WriteUnmapped | ExceptionCode::WritePerm => {
+                        EmuError::UnmappedWrite { pc, addr }
+                    }
+                    ExceptionCode::InvalidInstruction => EmuError::Decode { pc },
+                    _ => EmuError::Exit {
+                        pc,
+                        exit: VmExit::UnhandledException((code, value)),
+                    },
+                })
+            }
+            exit => Err(EmuError::Exit { pc, exit }),
+        }
+    }
+}
