@@ -12,6 +12,8 @@ use object::read::elf::{FileHeader, ProgramHeader};
 use object::LittleEndian as LE;
 
 const EM_BLACKFIN: u16 = 106;
+/// BF70x boot ROM; the ELF declares it without data.
+const BOOT_ROM: std::ops::Range<u64> = 0x0400_0000..0x0408_0000;
 const RWX: u8 = perm::READ | perm::WRITE | perm::EXEC | perm::INIT | perm::MAP;
 
 struct Segment<'a> {
@@ -20,7 +22,7 @@ struct Segment<'a> {
     data: &'a [u8],
 }
 
-/// Loads every PT_LOAD segment (file bytes, zero-filled to `memsz`) and
+/// Loads every PT_LOAD segment outside the boot ROM (file bytes, zero-filled to `memsz`) and
 /// returns the ELF entry point.
 pub(crate) fn load(mem: &mut Mmu, elf: &[u8]) -> anyhow::Result<u32> {
     let header = FileHeader32::<LE>::parse(elf).context("parsing ELF header")?;
@@ -40,12 +42,17 @@ pub(crate) fn load(mem: &mut Mmu, elf: &[u8]) -> anyhow::Result<u32> {
         if ph.p_type(endian) != PT_LOAD || ph.p_memsz(endian) == 0 {
             continue;
         }
+        let vaddr: u64 = ph.p_vaddr(endian).into();
+        // Boot ROM is left unmapped so ROM calls fault (naming the PC) instead of running zero NOPs.
+        if BOOT_ROM.contains(&vaddr) {
+            continue;
+        }
         let data = ph
             .data(endian, elf)
             .ok()
             .context("segment data out of file bounds")?;
         segments.push(Segment {
-            vaddr: ph.p_vaddr(endian).into(),
+            vaddr,
             memsz: ph.p_memsz(endian).into(),
             data,
         });

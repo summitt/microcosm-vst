@@ -57,3 +57,12 @@ fn runs_hardware_loop() {
     assert_eq!(m.reg(Reg::LC0), 0);
     assert_eq!(m.reg(Reg::R(2)), 12); // R2 += 1 at the bottom, once per iteration
 }
+
+/// The boot ROM (0x04000000..0x04080000) has no data in the ELF; calls into it
+/// must stop with an error, never slide through zero-filled NOPs.
+#[test]
+fn rom_range_is_unmapped() {
+    let mut m = Machine::load_elf(elf()).unwrap();
+    m.set_pc(0x040201c4);
+    assert!(m.step().is_err());
+}
