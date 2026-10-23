@@ -82,7 +82,8 @@ not run in the emulator.
 - **Mono from the second word.** In input mode 0 (the post-boot value of obj+0x50), only the
   second word of each frame is used, and both output channels carry the same signal. An impulse
   in the first word alone produces silence. Which physical jack this corresponds to is not
-  established.
+  established. `mc-ref` therefore sums a stereo input file to mono as (L + R) / 2 (controller
+  ruling 17) and feeds it to both input words (a mono file feeds its samples directly).
 - **35-tap linear-phase low-pass FIR** at the input (taps at 0x11902F08). It delays by 17 samples
   (centre tap) and has a DC gain of 1.0555, with about +-0.5 dB ripple to 20 kHz.
 - **Dry gain stage.** The dry gain (obj+0x1DC ramp vector, target obj+0x21C) multiplies by
@@ -189,16 +190,21 @@ has run, and there is no SD card.
 So the DSP output is **exactly zero for any input** (`post_boot_state_is_bypassed`: 64 blocks of
 +-0.5 FS).
 
-The test fixture `boot()` in `tests/audio.rs` therefore sends two MIDI CCs through the firmware's
-own dispatcher FUN_080DE076(0xB0, channel 0, cc, value). Task 7's `midi::send` will replace this.
+The test fixture `boot()` in `tests/audio.rs` therefore sends two MIDI CCs with `midi::cc`, i.e.
+through `midi::send` and the firmware's own UART receive path and byte parser (midi-input.md);
+~~it called the dispatcher FUN_080DE076(0xB0, channel 0, cc, value) directly before Task 7~~.
+The machine it starts from is the `boot::boot` state of the update box above: the power-up
+preset 20 has been requested and is loaded ~2 s (5 910 blocks) later.
 - **CC 102 = 127, engage** (FUN_080DBEEC -> FUN_11a01bce): sets 0x10F4 = 0x10F5 = 1. The dry gain
   then follows the Mix target.
 - **CC 9 = 0, Mix fully dry**: dry target 0x7FFFFFFF, wet 0. The dry gain ramps from 0 at
   f_to_fr32(4.17e-5) = 89 478 per sample, reaching unity after 24 000 samples (1 500 blocks,
   0.5 s).
 
-Wet-only (CC 102 alone, default Mix) gives silence for 3 000 blocks after an impulse: the
-granular engine needs a preset and its step clock, which is Task 7.
+~~Wet-only (CC 102 alone, default Mix) gives silence for 3 000 blocks after an impulse: the
+granular engine needs a preset and its step clock, which is Task 7.~~ (Post-Init_Task state
+only. Since Task 7 the boot ends with Mix fully dry from the pots, and the power-up load of
+preset 20 provides the preset and step clock; a wet render needs `cc:9` towards wet.)
 
 ## 6. Silence (Ruling 5)
 
@@ -226,9 +232,13 @@ FUN_11a0253c also runs on the first block. The 200 000-instruction bound of
 
 ## 8. Open points
 
-1. **Default control state for renders.** A render with no MIDI is silent (section 5). Task 6/7
-   must define the power-up controls: at least engage plus knob positions, through MIDI or a
-   modelled pot scan.
+1. ~~**Default control state for renders.** A render with no MIDI is silent (section 5).~~
+   Resolved: `boot::boot` runs the power-up tick and pot scan (pots read 0: Mix fully dry),
+   `mc-ref` engages by default (CC 102 = 127) and always pre-rolls until the power-up load of
+   preset 20 has completed and the gains (dry fade-in included) have settled. A render with no
+   MIDI is therefore the full-gain dry signal from output sample 0 (CLI test
+   `no_midi_render_starts_with_preset_loaded_and_full_dry`). What remains open is only that real
+   pot positions are not modelled.
 2. **Which jack is "mono"** (the second word of the frame), and the I2S slot order. CONFIDENCE:
    low.
 3. **Hardware ring latency** of about 13 blocks plus DMA, which `process_block` omits. CONFIDENCE:

@@ -28,8 +28,8 @@ The update does not contain the L2 boot ROM (0x04000000-0x0407FFFF), so these id
 | 0x0401CFB8 | `sinf` | called with `pi*x`, `pi/2*x` |
 | 0x0401CCA4 | `sin_fr32` (`sin(pi/2 * x)`; was labelled fract sqrt, see rom-routines.md) | grain window mode 4 (a sine window) |
 | 0x0401ED14 / 0x0401EB70 / 0x0401EC90 | 16-element fract32 vector ops (vec×vec, vec×scalar, vec add) | used on 16-sample blocks |
-| 0x0401730C | 16-sample IIR/biquad-like block filter with state | input stage of main process (states 0x11902DC8 / 0x11902E68) |
-| 0x0401ACFC | vector reduction (max/mean) over 16 | envelope follower |
+| 0x0401730C | `fir_fr32`: 35-tap FIR over a 16-sample block with delay-line state (not an IIR; see rom-routines.md) | input stage of main process, taps 0x11902F08 (states 0x11902DC8 / 0x11902E68) |
+| 0x0401ACFC | `mean_fr32`: mean of a 16-element fract32 vector (see rom-routines.md) | envelope follower |
 | 0x04018634 | table/window generator (400 / 200 point) | granular module ctor |
 | 0x040201C4 / 0x04022EA8 | memcpy / memset | sizes 0x40, 0x94 |
 | 0x04022A84 | sparse switch dispatcher | `P0` = table `{n, key[n], default, target[n]}`, key in `R0`; modelled in SLEIGH (`bfin_plus.sinc`) |
