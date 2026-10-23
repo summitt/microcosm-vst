@@ -40,25 +40,25 @@ pub const KNOB_SIZE: f32 = 56.0;
 pub const SELECTOR_SIZE: f32 = 72.0;
 const KNOB_PITCH_X: f32 = 90.0;
 const KNOB_X0: f32 = 75.0; // centre of first column
-const KNOB_ROW_Y: [f32; 2] = [170.0, 290.0];
+const KNOB_ROW_Y: [f32; 2] = [190.0, 330.0];
 
 pub const BANK_W: f32 = 150.0;
 pub const BANK_H: f32 = 92.0;
-const BANK_X: [f32; 2] = [400.0, 720.0];
-const BANK_Y: [f32; 2] = [108.0, 214.0];
+const BANK_X: [f32; 2] = [410.0, 710.0];
+const BANK_Y: [f32; 2] = [120.0, 226.0];
 pub const BANK_TITLE_H: f32 = 22.0;
 pub const BANK_ROW_H: f32 = 20.0;
-const SELECTOR_CENTRE: Pos2 = pos2(635.0, 205.0);
+const SELECTOR_CENTRE: Pos2 = pos2(635.0, 200.0);
 
-pub const LOOPER_PANEL: Rect = Rect { min: pos2(400.0, 324.0), max: pos2(870.0, 396.0) };
-pub const SHIFT_ROW_Y: f32 = 432.0;
+pub const LOOPER_PANEL: Rect = Rect { min: pos2(410.0, 340.0), max: pos2(860.0, 412.0) };
+pub const SHIFT_ROW_Y: f32 = 450.0;
 const BAR_W: f32 = 14.0;
 const BAR_H: f32 = 26.0;
 const BAR_GAP: f32 = 5.0;
-const BAR_Y: f32 = 468.0;
-const FOOT_SIZE: f32 = 44.0;
-const FOOT_Y: f32 = 580.0;
-const FOOT_X: [f32; 3] = [100.0, 450.0, 800.0];
+const BAR_Y: f32 = 490.0;
+const FOOT_SIZE: f32 = 48.0;
+const FOOT_Y: f32 = 590.0;
+const FOOT_X: [f32; 3] = [140.0, 450.0, 760.0];
 
 /// Bank boxes as (category, outer rect), in the mockup's arrangement.
 pub fn bank_box(cat: Category) -> Rect {
@@ -105,14 +105,14 @@ pub fn rect(c: Control) -> Rect {
             let x = WINDOW_W / 2.0 - total / 2.0 + i as f32 * (BAR_W + BAR_GAP);
             Rect::from_min_size(pos2(x, BAR_Y), vec2(BAR_W, BAR_H))
         }
-        Control::LooperButton => Rect::from_center_size(pos2(600.0, 362.0), vec2(40.0, 30.0)),
-        Control::LooperReverseButton => Rect::from_center_size(pos2(668.0, 362.0), vec2(56.0, 30.0)),
+        Control::LooperButton => Rect::from_center_size(pos2(588.0, 376.0), vec2(96.0, 28.0)),
+        Control::LooperReverseButton => Rect::from_center_size(pos2(684.0, 376.0), vec2(80.0, 28.0)),
         Control::LooperOptLed(o) => {
             let (x, y, w) = match o {
-                LooperOpt::PreFx => (412.0, 334.0, 110.0),
-                LooperOpt::LooperOnly => (412.0, 358.0, 110.0),
-                LooperOpt::Burst => (752.0, 334.0, 108.0),
-                LooperOpt::Quantize => (752.0, 358.0, 108.0),
+                LooperOpt::PreFx => (420.0, 350.0, 110.0),
+                LooperOpt::LooperOnly => (420.0, 376.0, 110.0),
+                LooperOpt::Burst => (742.0, 350.0, 108.0),
+                LooperOpt::Quantize => (742.0, 376.0, 108.0),
             };
             Rect::from_min_size(pos2(x, y), vec2(w, 20.0))
         }

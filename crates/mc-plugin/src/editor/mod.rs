@@ -1,10 +1,11 @@
-//! Editor: branded 900x660 egui window. This task draws the static frame (panel, logos, bank
-//! boxes, empty info strip); knobs and interactive parts come later and use `layout`/`theme`.
+//! Editor: branded 900x660 egui window: static frame here, knobs in `knob`, everything else
+//! interactive in `panel`.
 
 pub mod assets;
 pub mod format;
 pub mod knob;
 pub mod layout;
+pub mod panel;
 pub mod theme;
 
 use crate::gestures::Shift;
@@ -27,6 +28,7 @@ pub fn default_state() -> Arc<EguiState> {
 struct Ui {
     logos: Option<assets::Logos>,
     knobs: knob::Knobs,
+    panel: panel::Panel,
     shift: Shift,
     /// Dev-only: `MC_UI_FORCE_SHIFT=1` shows the Shift layer without holding a key (screenshots).
     force_shift: bool,
@@ -37,6 +39,7 @@ pub fn create(params: Arc<MicrocosmParams>, shared: Arc<Shared>) -> Option<Box<d
     let state = Ui {
         logos: None,
         knobs: knob::Knobs::new(params.param_map()),
+        panel: panel::Panel::default(),
         shift: Shift::default(),
         force_shift: std::env::var_os("MC_UI_FORCE_SHIFT").is_some_and(|v| v == "1"),
     };
@@ -53,7 +56,10 @@ pub fn create(params: Arc<MicrocosmParams>, shared: Arc<Shared>) -> Option<Box<d
                 .show(ctx, |ui| {
                     paint_frame(ui.painter(), st.logos.as_ref());
                     st.knobs.show(ui, setter, shift, overridden);
+                    st.panel.show(ui, setter, &st.knobs, &params, &shared, &mut st.shift);
                 });
+            // Animate the status strip and LEDs while the editor is open.
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         },
     )
 }

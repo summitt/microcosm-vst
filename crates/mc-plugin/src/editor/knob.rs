@@ -127,6 +127,13 @@ impl Knobs {
         }
     }
 
+    /// One complete gesture (begin, set, end) for discrete controls.
+    pub(super) fn set_once(&self, setter: &ParamSetter, id: &str, v: f32) {
+        self.begin(setter, id);
+        self.set(setter, id, v);
+        self.end(setter, id);
+    }
+
     fn begin(&self, setter: &ParamSetter, id: &str) {
         if let Some(p) = self.ptr(id) {
             unsafe { setter.raw_context.raw_begin_set_parameter(p) };
