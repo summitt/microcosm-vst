@@ -140,3 +140,49 @@ fn shift_from_button_or_keyboard() {
     assert!(sh.active(true));
 }
 
+
+#[test]
+fn selector_slow_drag_cancels_hold() {
+    // Down, slow drag (less than one detent), tick@800 -> no PresetOp (a pending copy on a
+    // USER slot must never be saved by navigating).
+    let user = PresetId(50);
+    let mut s = Selector::default();
+    assert_eq!(s.press(Gesture::Down, 0, user, true, false), None);
+    for _ in 0..4 {
+        s.motion(1.0, false); // 4 px total over several frames
+    }
+    assert_eq!(s.tick(800, user, true), None);
+    assert_eq!(s.tick(2000, user, true), None);
+    // Releasing after moving is not a click either.
+    assert_eq!(s.press(Gesture::Up, 2100, user, true, false), None);
+}
+
+#[test]
+fn selector_jitter_under_threshold_still_holds() {
+    let user = PresetId(50);
+    let mut s = Selector::default();
+    s.press(Gesture::Down, 0, user, true, false);
+    s.motion(1.0, false);
+    s.motion(1.5, false); // 2.5 px total: still a press
+    assert_eq!(s.tick(800, user, true), Some(UiOutput::PresetOp(PresetOpKind::Save)));
+}
+
+#[test]
+fn selector_scroll_during_press_cancels_hold_and_click() {
+    let cur = PresetId(10);
+    let mut s = Selector::default();
+    s.press(Gesture::Down, 0, cur, false, false);
+    s.motion(0.0, true);
+    assert_eq!(s.tick(800, cur, false), None);
+    let mut s = Selector::default();
+    s.press(Gesture::Down, 0, cur, false, false);
+    s.motion(0.0, true);
+    assert_eq!(s.press(Gesture::Up, 100, cur, false, false), None);
+    // Motion with no press in progress is ignored; the next press works normally.
+    s.motion(50.0, true);
+    s.press(Gesture::Down, 1000, cur, false, false);
+    assert_eq!(
+        s.press(Gesture::Up, 1100, cur, false, false),
+        Some(UiOutput::Toggle(ToggleTarget::Reverse, true))
+    );
+}

@@ -27,8 +27,8 @@ pub struct Panel {
     pending: VecDeque<UiCommand>,
     drag_acc: f32,
     scroll_acc: f32,
-    /// The selector was turned during the current press, so releasing is not a click.
-    rotated: bool,
+    /// A host gesture on `preset` is open for the selector drag in progress.
+    sel_gesture: bool,
     sel_down: bool,
     foot_down: [bool; 3],
     shift_down: bool,
@@ -42,7 +42,7 @@ impl Default for Panel {
             pending: VecDeque::new(),
             drag_acc: 0.0,
             scroll_acc: 0.0,
-            rotated: false,
+            sel_gesture: false,
             sel_down: false,
             foot_down: [false; 3],
             shift_down: false,
@@ -108,13 +108,20 @@ impl Panel {
         }
         let cp = shared.copy_pending.load(std::sync::atomic::Ordering::Relaxed);
         let out = self.selector.tick(now_ms, preset, cp);
-        if !self.rotated {
-            self.emit(out, setter, knobs);
-        }
+        self.emit(out, setter, knobs);
         self.flush(shared);
 
         let text = strip_text(preset, &status, ctrl.subdivision, params.reverse.value());
         paint_strip(ui.painter(), &text);
+    }
+
+    /// Forget an in-progress selector press/drag cut short by the window closing (its host
+    /// gesture was already ended).
+    pub(super) fn cancel_drag(&mut self) {
+        self.selector = Selector::default();
+        self.sel_gesture = false;
+        self.sel_down = false;
+        self.drag_acc = 0.0;
     }
 
     fn flush(&mut self, shared: &Shared) {
@@ -163,36 +170,51 @@ impl Panel {
         let cp = shared.copy_pending.load(std::sync::atomic::Ordering::Relaxed);
         let reverse = params.reverse.value();
         if d {
-            self.rotated = false;
             self.drag_acc = 0.0;
             let out = self.selector.press(Gesture::Down, now_ms, preset, cp, reverse);
             self.emit(out, setter, knobs);
         }
 
-        let mut detents = 0;
+        // Any pointer travel or scroll during the press makes it a rotation (no hold, no click).
+        let scroll = if resp.hovered() { ui.input(|i| i.raw_scroll_delta.y) } else { 0.0 };
+        let travel = if resp.dragged() { resp.drag_delta().length() } else { 0.0 };
+        self.selector.motion(travel, scroll != 0.0);
+
+        // One host gesture spans the whole selector drag, like the knobs.
+        if resp.drag_started() && !self.sel_gesture {
+            knobs.begin(setter, "preset");
+            self.sel_gesture = true;
+        }
+        let mut drag_detents = 0;
         if resp.dragged() {
             self.drag_acc -= resp.drag_delta().y; // drag up = next preset
             let n = (self.drag_acc / DETENT_PX).trunc();
             self.drag_acc -= n * DETENT_PX;
-            detents += n as i32;
+            drag_detents = n as i32;
         }
-        if resp.hovered() {
-            self.scroll_acc += ui.input(|i| i.raw_scroll_delta.y) / SCROLL_PX_PER_NOTCH;
+        let mut scroll_detents = 0;
+        if scroll != 0.0 {
+            self.scroll_acc += scroll / SCROLL_PX_PER_NOTCH;
             let n = self.scroll_acc.trunc();
             self.scroll_acc -= n;
-            detents += n as i32;
+            scroll_detents = n as i32;
         }
+        let detents = drag_detents + scroll_detents;
         if detents != 0 {
-            self.rotated = true;
             let next = self.selector.rotate(preset, detents);
-            self.set_preset(setter, knobs, next);
+            if self.sel_gesture {
+                knobs.set(setter, "preset", preset_norm(next));
+            } else {
+                self.set_preset(setter, knobs, next);
+            }
+        }
+        if self.sel_gesture && (resp.drag_stopped() || (!resp.is_pointer_button_down_on() && !resp.dragged())) {
+            knobs.end(setter, "preset");
+            self.sel_gesture = false;
         }
         if u {
             let out = self.selector.press(Gesture::Up, now_ms, preset, cp, reverse);
-            if !self.rotated {
-                self.emit(out, setter, knobs);
-            }
-            self.rotated = false;
+            self.emit(out, setter, knobs);
         }
 
         let p = ui.painter();

@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod format;
+pub mod host_gestures;
 pub mod knob;
 pub mod layout;
 pub mod panel;
@@ -30,23 +31,31 @@ struct Ui {
     knobs: knob::Knobs,
     panel: panel::Panel,
     shift: Shift,
-    /// Dev-only: `MC_UI_FORCE_SHIFT=1` shows the Shift layer without holding a key (screenshots).
+    /// Dev-only (debug builds): `MC_UI_FORCE_SHIFT=1` shows the Shift layer without holding a
+    /// key, for screenshots. Always false in release builds.
     force_shift: bool,
 }
 
 pub fn create(params: Arc<MicrocosmParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
     use nih_plug::prelude::Params;
+    let open = Arc::new(host_gestures::OpenGestures::default());
     let state = Ui {
         logos: None,
-        knobs: knob::Knobs::new(params.param_map()),
+        knobs: knob::Knobs::new(params.param_map(), open.clone()),
         panel: panel::Panel::default(),
         shift: Shift::default(),
-        force_shift: std::env::var_os("MC_UI_FORCE_SHIFT").is_some_and(|v| v == "1"),
+        force_shift: force_shift_from_env(),
     };
-    create_egui_editor(
+    let params_for_close = params.clone();
+    let inner = create_egui_editor(
         params.editor_state.clone(),
         state,
-        |ctx, st| st.logos = assets::Logos::load(ctx),
+        |ctx, st| {
+            st.logos = assets::Logos::load(ctx);
+            // A new window: drags from a previous window ended when it closed.
+            st.knobs.cancel_drag();
+            st.panel.cancel_drag();
+        },
         move |ctx, setter, st| {
             let _keep_params_alive = &params;
             let shift = st.shift.active(ctx.input(|i| i.modifiers.shift) || st.force_shift);
@@ -61,7 +70,22 @@ pub fn create(params: Arc<MicrocosmParams>, shared: Arc<Shared>) -> Option<Box<d
             // Animate the status strip and LEDs while the editor is open.
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         },
-    )
+    )?;
+    Some(Box::new(host_gestures::GestureClosingEditor {
+        inner,
+        open,
+        params: params_for_close,
+    }))
+}
+
+#[cfg(debug_assertions)]
+fn force_shift_from_env() -> bool {
+    std::env::var_os("MC_UI_FORCE_SHIFT").is_some_and(|v| v == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn force_shift_from_env() -> bool {
+    false
 }
 
 fn paint_frame(p: &Painter, logos: Option<&assets::Logos>) {

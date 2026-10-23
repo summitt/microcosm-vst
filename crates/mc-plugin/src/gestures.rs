@@ -95,7 +95,7 @@ impl Footswitches {
     }
 
     pub fn middle(&mut self, g: Gesture, _now_ms: u64, bypass: bool) -> Option<UiOutput> {
-        (g == Gesture::Down).then(|| UiOutput::Toggle(ToggleTarget::Bypass, !bypass))
+        (g == Gesture::Down).then_some(UiOutput::Toggle(ToggleTarget::Bypass, !bypass))
     }
 
     pub fn right(&mut self, g: Gesture, now_ms: u64, c: &ControlState) -> Option<UiOutput> {
@@ -137,9 +137,24 @@ impl Footswitches {
     }
 }
 
+/// Pointer travel during a selector press beyond which the press counts as turning the
+/// knob: it then neither fires the hold (copy/save) nor toggles FWD/REV on release.
+pub const SELECTOR_MOVE_PX: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug)]
+struct SelectorPress {
+    since: u64,
+    /// The hold already fired.
+    fired: bool,
+    /// Total pointer travel in px since the press.
+    travel: f32,
+    /// Moved or scrolled: this press is a rotation, not a click or hold.
+    rotated: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Selector {
-    down: Option<(u64, bool)>, // (since, hold already fired)
+    down: Option<SelectorPress>,
 }
 
 fn hold_op(current: PresetId, copy_pending: bool) -> UiOutput {
@@ -161,14 +176,19 @@ impl Selector {
     ) -> Option<UiOutput> {
         match g {
             Gesture::Down => {
-                self.down = Some((now_ms, false));
+                self.down = Some(SelectorPress {
+                    since: now_ms,
+                    fired: false,
+                    travel: 0.0,
+                    rotated: false,
+                });
                 None
             }
             Gesture::Up => {
-                let (since, fired) = self.down.take()?;
-                if fired {
+                let p = self.down.take()?;
+                if p.fired || p.rotated {
                     None
-                } else if now_ms.saturating_sub(since) >= HOLD_MS {
+                } else if now_ms.saturating_sub(p.since) >= HOLD_MS {
                     // Released after the threshold without a tick: still a hold.
                     Some(hold_op(current, copy_pending))
                 } else {
@@ -178,10 +198,28 @@ impl Selector {
         }
     }
 
+    /// Pointer movement during a press: `drag_px` is this frame's travel (any direction),
+    /// `scrolled` any non-zero wheel input. Once the total travel exceeds
+    /// [`SELECTOR_MOVE_PX`] or any scroll arrives, the press is a rotation: the pending hold
+    /// is cancelled and the release is not a click. Ignored when no press is in progress.
+    pub fn motion(&mut self, drag_px: f32, scrolled: bool) {
+        if let Some(p) = self.down.as_mut() {
+            p.travel += drag_px.abs();
+            if scrolled || p.travel > SELECTOR_MOVE_PX {
+                p.rotated = true;
+            }
+        }
+    }
+
+    /// The current press has turned into a rotation.
+    pub fn rotating(&self) -> bool {
+        self.down.is_some_and(|p| p.rotated)
+    }
+
     pub fn tick(&mut self, now_ms: u64, current: PresetId, copy_pending: bool) -> Option<UiOutput> {
-        let (since, fired) = self.down.as_mut().map(|(s, f)| (*s, f))?;
-        if !*fired && now_ms.saturating_sub(since) >= HOLD_MS {
-            *fired = true;
+        let p = self.down.as_mut()?;
+        if !p.fired && !p.rotated && now_ms.saturating_sub(p.since) >= HOLD_MS {
+            p.fired = true;
             return Some(hold_op(current, copy_pending));
         }
         None

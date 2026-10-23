@@ -1,11 +1,13 @@
 //! Knob maths (pure) and the egui knob widget.
 
 use super::format::{hover_text, knob_label};
+use super::host_gestures::OpenGestures;
 use super::layout::{self, Control, KnobId};
 use super::theme;
 use nih_plug::prelude::{ParamPtr, ParamSetter};
 use nih_plug_egui::egui::{self, Align2, Color32, FontId, Painter, Pos2, Sense, Stroke};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Total pointer sweep in degrees: min at -135, max at +135, 0 = straight up.
 pub const SWEEP_DEG: f32 = 270.0;
@@ -83,6 +85,8 @@ pub struct Knobs {
     params: HashMap<String, ParamPtr>,
     drag: Option<Drag>,
     scroll_acc: f32,
+    /// Gestures begun and not yet ended, closed by the window handle if the editor shuts.
+    open: Arc<OpenGestures>,
 }
 
 #[derive(Clone, Copy)]
@@ -96,8 +100,18 @@ struct Drag {
 
 impl Knobs {
     /// `params` must stay alive as long as this value (the editor holds the `Arc`).
-    pub fn new(map: Vec<(String, ParamPtr, String)>) -> Self {
-        Self { params: map.into_iter().map(|(id, p, _)| (id, p)).collect(), drag: None, scroll_acc: 0.0 }
+    pub fn new(map: Vec<(String, ParamPtr, String)>, open: Arc<OpenGestures>) -> Self {
+        Self {
+            params: map.into_iter().map(|(id, p, _)| (id, p)).collect(),
+            drag: None,
+            scroll_acc: 0.0,
+            open,
+        }
+    }
+
+    /// Forget a drag cut short by the window closing (its gesture was already ended).
+    pub(super) fn cancel_drag(&mut self) {
+        self.drag = None;
     }
 
     fn ptr(&self, id: &str) -> Option<ParamPtr> {
@@ -120,7 +134,7 @@ impl Knobs {
             .unwrap_or_default()
     }
 
-    fn set(&self, setter: &ParamSetter, id: &str, v: f32) {
+    pub(super) fn set(&self, setter: &ParamSetter, id: &str, v: f32) {
         if let Some(p) = self.ptr(id) {
             // SAFETY: see `value`.
             unsafe { setter.raw_context.raw_set_parameter_normalized(p, v) };
@@ -128,20 +142,22 @@ impl Knobs {
     }
 
     /// One complete gesture (begin, set, end) for discrete controls.
-    pub(super) fn set_once(&self, setter: &ParamSetter, id: &str, v: f32) {
+    pub(super) fn set_once(&self, setter: &ParamSetter, id: &'static str, v: f32) {
         self.begin(setter, id);
         self.set(setter, id, v);
         self.end(setter, id);
     }
 
-    fn begin(&self, setter: &ParamSetter, id: &str) {
+    pub(super) fn begin(&self, setter: &ParamSetter, id: &'static str) {
         if let Some(p) = self.ptr(id) {
+            self.open.begin(id);
             unsafe { setter.raw_context.raw_begin_set_parameter(p) };
         }
     }
 
-    fn end(&self, setter: &ParamSetter, id: &str) {
+    pub(super) fn end(&self, setter: &ParamSetter, id: &'static str) {
         if let Some(p) = self.ptr(id) {
+            self.open.end(id);
             unsafe { setter.raw_context.raw_end_set_parameter(p) };
         }
     }
