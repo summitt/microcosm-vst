@@ -6,6 +6,13 @@ pub mod engine;
 pub mod placeholder;
 pub mod presets;
 
+pub use controls::{
+    looper_speed_ratio, ControlState, FadeShape, HoldStyle, LoopOrder, ReverbMode, Subdivision,
+};
+pub use engine::{Actions, BlockContext, Engine, EngineStatus, LooperState};
+pub use placeholder::DryEngine;
+pub use presets::{Category, Effect, PresetId, FACTORY_COUNT, PRESET_COUNT, USER_SLOTS};
+
 /// Internal engine sample rate.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Engine block size in frames.

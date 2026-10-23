@@ -1,0 +1,341 @@
+//! Host adapter: runs the 48 kHz / 16-frame engine inside a host running at any rate and
+//! buffer size, with constant reported latency, mono input sum, gains and bypass.
+//!
+//! Chain: input gain -> sanitise -> mono sum -> host->48 kHz -> 16-frame blocks -> engine
+//! -> 48 kHz->host -> latency FIFO -> bypass crossfade -> output gain.
+//! Everything is allocated in [`HostAdapter::new`]; `process` is real-time safe.
+
+use crate::resample::StreamResampler;
+use crate::transport::{HostTransport, TransportClock, DEFAULT_TEMPO};
+use mc_dsp::{Actions, BlockContext, ControlState, Engine, EngineStatus, BLOCK, SAMPLE_RATE};
+
+/// Bypass crossfade length in host samples.
+pub const BYPASS_RAMP: usize = 480;
+/// Host frames handled per inner step; bounds the intermediate buffers.
+const STEP: usize = 64;
+/// Slack in the output FIFO beyond the latency pre-fill, for resampler output bursts.
+const QUEUE_SLACK: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdapterSettings {
+    /// Linear gain applied before everything else.
+    pub input_gain: f32,
+    /// Linear gain applied last.
+    pub output_gain: f32,
+    pub bypass: bool,
+}
+
+pub struct HostAdapter<E: Engine> {
+    engine: E,
+    clock: TransportClock,
+    last_ctx: BlockContext,
+    host_rate: f64,
+    max_block: usize,
+    /// `None` when the host runs at 48 kHz.
+    input_rs: Option<StreamResampler>,
+    output_rs: Option<StreamResampler>,
+    latency: u32,
+    /// Silence the output FIFO starts with.
+    prefill: usize,
+    block: [[f32; 2]; BLOCK],
+    block_fill: usize,
+    /// Output FIFO (ring) of host-rate wet frames.
+    queue: Vec<[f32; 2]>,
+    queue_read: usize,
+    queue_len: usize,
+    /// Dry path delay line of exactly `latency` host frames, for bypass.
+    dry_line: Vec<[f32; 2]>,
+    dry_pos: usize,
+    pending: Actions,
+    /// 0 = fully processed, 1 = fully bypassed.
+    bypass_mix: f32,
+    /// Set by the first `process` call, which starts in its bypass state without a ramp.
+    started: bool,
+    host_frames: u64,
+    engine_frames: u64,
+    wet: [[f32; 2]; STEP],
+    dry: [[f32; 2]; STEP],
+    scratch: [[f32; 2]; STEP],
+}
+
+fn sanitise(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+impl<E: Engine> HostAdapter<E> {
+    pub fn new(engine: E, host_rate: f32, max_block: usize) -> Self {
+        let engine_rate = SAMPLE_RATE as f64;
+        let host_hz = host_rate.round() as u32;
+        let engine_latency = engine.latency() as f64;
+        let (input_rs, output_rs, prefill, extra) = if host_hz == SAMPLE_RATE {
+            (None, None, BLOCK, engine_latency)
+        } else {
+            let input = StreamResampler::new(host_hz, SAMPLE_RATE, 1);
+            let output = StreamResampler::new(SAMPLE_RATE, host_hz, 2);
+            let to_host = host_hz as f64 / engine_rate;
+            // Worst-case host frames between a sample entering and its result being ready:
+            // input resampler buffering, a 16-frame block, output resampler buffering.
+            let lag = input.production_lag_frames()
+                + (BLOCK as f64 + output.production_lag_frames()) * to_host;
+            // Signal delay of the chain beyond the pre-fill, in host frames (the resampler
+            // delays cancel to 0 up to rounding; rounded up below).
+            let extra = output.delay_frames() + (engine_latency + input.delay_frames()) * to_host;
+            (Some(input), Some(output), lag.ceil() as usize, extra)
+        };
+        let latency = prefill + (extra - 1e-9).ceil().max(0.0) as usize;
+        let queue = vec![[0.0; 2]; (prefill + QUEUE_SLACK).next_power_of_two()];
+        let mut adapter = Self {
+            engine,
+            clock: TransportClock::new(),
+            last_ctx: Self::initial_context(),
+            host_rate: host_hz as f64,
+            max_block,
+            input_rs,
+            output_rs,
+            latency: latency as u32,
+            prefill,
+            block: [[0.0; 2]; BLOCK],
+            block_fill: 0,
+            queue,
+            queue_read: 0,
+            queue_len: 0,
+            dry_line: vec![[0.0; 2]; latency],
+            dry_pos: 0,
+            pending: Actions::empty(),
+            bypass_mix: 0.0,
+            started: false,
+            host_frames: 0,
+            engine_frames: 0,
+            wet: [[0.0; 2]; STEP],
+            dry: [[0.0; 2]; STEP],
+            scratch: [[0.0; 2]; STEP],
+        };
+        adapter.reset_streams();
+        adapter
+    }
+
+    fn initial_context() -> BlockContext {
+        BlockContext {
+            tempo_bpm: DEFAULT_TEMPO,
+            beat: 0.0,
+            playing: false,
+            jumped: false,
+        }
+    }
+
+    pub fn latency_host_samples(&self) -> u32 {
+        self.latency
+    }
+
+    pub fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    pub fn last_context(&self) -> BlockContext {
+        self.last_ctx
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        self.engine.status()
+    }
+
+    /// Clears all audio state. Pending actions and the bypass state are kept.
+    pub fn reset(&mut self) {
+        self.engine.reset();
+        self.clock = TransportClock::new();
+        self.last_ctx = Self::initial_context();
+        self.reset_streams();
+    }
+
+    fn reset_streams(&mut self) {
+        for rs in [&mut self.input_rs, &mut self.output_rs]
+            .into_iter()
+            .flatten()
+        {
+            rs.reset();
+        }
+        self.block_fill = 0;
+        self.queue.fill([0.0; 2]);
+        self.queue_read = 0;
+        self.queue_len = self.prefill;
+        self.dry_line.fill([0.0; 2]);
+        self.dry_pos = 0;
+        self.host_frames = 0;
+        self.engine_frames = 0;
+    }
+
+    pub fn process(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        transport: &HostTransport,
+        controls: &ControlState,
+        actions: Actions,
+        settings: &AdapterSettings,
+    ) {
+        debug_assert_eq!(left.len(), right.len());
+        debug_assert!(
+            left.len() <= self.max_block,
+            "host buffer larger than max_block"
+        );
+        if !self.started {
+            self.bypass_mix = if settings.bypass { 1.0 } else { 0.0 };
+        }
+        self.started = true;
+        self.pending.insert(actions);
+
+        // Time from this buffer's first input sample to the next engine block's first sample.
+        let (delay_in, to_engine) = match &self.input_rs {
+            Some(rs) => (rs.delay_frames(), SAMPLE_RATE as f64 / self.host_rate),
+            None => (0.0, 1.0),
+        };
+        let next_block_host = (self.engine_frames as f64 - delay_in) / to_engine;
+        self.clock.begin_buffer(
+            transport,
+            (next_block_host - self.host_frames as f64) / self.host_rate,
+        );
+
+        let frames = left.len().min(right.len());
+        let mut start = 0;
+        while start < frames {
+            let n = STEP.min(frames - start);
+            self.step(
+                &mut left[start..start + n],
+                &mut right[start..start + n],
+                controls,
+                settings,
+            );
+            start += n;
+        }
+    }
+
+    fn step(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        controls: &ControlState,
+        settings: &AdapterSettings,
+    ) {
+        let n = left.len();
+        // Bypass mix per frame: 0 = processed, 1 = bypassed, ramping linearly on changes.
+        let mut mix = [0.0f32; STEP];
+        let target = if settings.bypass { 1.0 } else { 0.0 };
+        let ramp = 1.0 / BYPASS_RAMP as f32;
+        for m in &mut mix[..n] {
+            let g = self.bypass_mix;
+            *m = g;
+            self.bypass_mix = if target > g {
+                (g + ramp).min(1.0)
+            } else if target < g {
+                (g - ramp).max(0.0)
+            } else {
+                g
+            };
+        }
+
+        for i in 0..n {
+            let l = sanitise(left[i] * settings.input_gain);
+            let r = sanitise(right[i] * settings.input_gain);
+            self.dry[i] = std::mem::replace(&mut self.dry_line[self.dry_pos], [l, r]);
+            self.dry_pos = (self.dry_pos + 1) % self.dry_line.len();
+            // Buffered bypass: the effects get silence while bypassed, faded with the same ramp.
+            let mono = (l + r) * 0.5 * (1.0 - mix[i]);
+            self.wet[i] = [mono, mono];
+        }
+
+        if let Some(rs) = &mut self.input_rs {
+            rs.push(&self.wet[..n]);
+        }
+        let mut next = 0;
+        loop {
+            let got = match &mut self.input_rs {
+                Some(rs) => rs.pop(&mut self.block[self.block_fill..]),
+                None => {
+                    let k = (BLOCK - self.block_fill).min(n - next);
+                    self.block[self.block_fill..self.block_fill + k]
+                        .copy_from_slice(&self.wet[next..next + k]);
+                    next += k;
+                    k
+                }
+            };
+            if got == 0 {
+                break;
+            }
+            self.block_fill += got;
+            if self.block_fill == BLOCK {
+                self.run_block(controls);
+            }
+        }
+
+        let available = self.queue_len.min(n);
+        debug_assert_eq!(available, n, "output FIFO underrun");
+        let cap = self.queue.len();
+        for w in &mut self.wet[..available] {
+            *w = self.queue[self.queue_read];
+            self.queue_read = (self.queue_read + 1) % cap;
+        }
+        self.wet[available..n].fill([0.0; 2]);
+        self.queue_len -= available;
+
+        for i in 0..n {
+            let g = mix[i];
+            let [l, r] = if g == 0.0 {
+                self.wet[i]
+            } else if g == 1.0 {
+                self.dry[i]
+            } else {
+                let (w, d) = (self.wet[i], self.dry[i]);
+                [w[0] * (1.0 - g) + d[0] * g, w[1] * (1.0 - g) + d[1] * g]
+            };
+            left[i] = l * settings.output_gain;
+            right[i] = r * settings.output_gain;
+        }
+        self.host_frames += n as u64;
+    }
+
+    fn run_block(&mut self, controls: &ControlState) {
+        let ctx = self.clock.next_block();
+        let actions = std::mem::replace(&mut self.pending, Actions::empty());
+        self.engine
+            .process_block(&mut self.block, &ctx, controls, actions);
+        self.last_ctx = ctx;
+        self.block_fill = 0;
+        self.engine_frames += BLOCK as u64;
+        match &mut self.output_rs {
+            Some(rs) => {
+                rs.push(&self.block);
+                loop {
+                    let got = rs.pop(&mut self.scratch);
+                    if got == 0 {
+                        break;
+                    }
+                    Self::enqueue(
+                        &mut self.queue,
+                        self.queue_read,
+                        &mut self.queue_len,
+                        &self.scratch[..got],
+                    );
+                }
+            }
+            None => Self::enqueue(
+                &mut self.queue,
+                self.queue_read,
+                &mut self.queue_len,
+                &self.block,
+            ),
+        }
+    }
+
+    fn enqueue(queue: &mut [[f32; 2]], read: usize, len: &mut usize, frames: &[[f32; 2]]) {
+        let cap = queue.len();
+        debug_assert!(*len + frames.len() <= cap, "output FIFO overflow");
+        for f in frames.iter().take(cap - *len) {
+            queue[(read + *len) % cap] = *f;
+            *len += 1;
+        }
+    }
+}
