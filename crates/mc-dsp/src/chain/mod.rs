@@ -3,4 +3,5 @@
 
 pub mod band_filter;
 pub mod envelope;
+pub mod gains;
 pub mod input;

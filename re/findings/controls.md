@@ -69,8 +69,10 @@ mode's `+0x20` slot (normal mode: `FUN_080DF7BE(knob_id, x)`).
 
 Equal-gain "both full at centre" law: for `m∈[0,1]`
 ```
-m ≤ 0.5: gainA = A,               gainB = 2m * B
-m > 0.5: gainA = (2 - 2m) * A,    gainB = B
+m < 0.5: gainA = A,               gainB = 2m * B
+m ≥ 0.5: gainA = (2 - 2m) * A,    gainB = B
 ```
 (`FUN_11A01E2A/11A01E56` store targets in 1.31 and ramp to them linearly over 256 samples: step = |Δ| >> 8.)
 Space also: below 0.01 → 0; a reverb-send gain `min(x/0.3, 1) * table[mode]` (`0x8C000060 + 40*mode`).
+(The comparison is `f_ge`, 0x040217D0, which Ghidra names `f_gt`. Full port and field map:
+`chain-gains.md`.)

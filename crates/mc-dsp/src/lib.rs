@@ -2,6 +2,7 @@
 //! Pure library; no firmware code or data.
 
 pub mod chain;
+pub mod control;
 pub mod controls;
 pub mod engine;
 pub mod fixed;
