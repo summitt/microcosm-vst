@@ -250,6 +250,172 @@ pub fn modff(x: f32) -> (f32, f32) {
     (frac, ip)
 }
 
+// ---- powf ---------------------------------------------------------------------------------
+
+/// Cody & Waite's table `A1` for [`powf`]: `A1[i] ≈ 2^(-(i-1)/16)` for `i` in 1..=17 as binary32
+/// (bit patterns; not all are the nearest float, so they are kept as given). `A1[0]` is unused.
+const POW_A1: [u32; 18] = [
+    0x0000_0000,
+    0x3F80_0000,
+    0x3F75_257D,
+    0x3F6A_C0C6,
+    0x3F60_CCDE,
+    0x3F57_44FC,
+    0x3F4E_248C,
+    0x3F45_672A,
+    0x3F3D_08A3,
+    0x3F35_04F3,
+    0x3F2D_583E,
+    0x3F25_FED6,
+    0x3F1E_F532,
+    0x3F18_37F0,
+    0x3F11_C3D3,
+    0x3F0B_95C1,
+    0x3F05_AAC3,
+    0x3F00_0000,
+];
+
+/// Cody & Waite's table `A2` for [`powf`]: `A2[j]` ≈ the correction `2^(-(2j-1)/16) - A1[2j]`
+/// for `j` in 1..=8 (bit patterns). `A2[0]` is unused.
+const POW_A2: [u32; 9] = [
+    0x0000_0000,
+    0x31A9_2436,
+    0x336C_2A94,
+    0x31A8_FC24,
+    0x331F_580C,
+    0x336A_42A1,
+    0x32C1_2342,
+    0x32E7_5623,
+    0x32CF_9890,
+];
+
+const F32_INF_BITS: u32 = 0x7F80_0000;
+
+fn a1(i: usize) -> f32 {
+    f32::from_bits(POW_A1[i])
+}
+
+/// `y > 0` and not NaN, tested on the bit pattern the way the firmware does (sign clear,
+/// `bits <= +inf`, `bits != 0`).
+fn positive_bits(y: f32) -> bool {
+    let b = y.to_bits();
+    b >> 31 == 0 && b as i32 <= F32_INF_BITS as i32 && b != 0
+}
+
+/// `y < 0` and not NaN on the bit pattern (sign set, `bits <= -inf` as signed, `bits != -0`), the
+/// firmware's inline test.
+pub(crate) fn negative_bits(y: f32) -> bool {
+    let b = y.to_bits();
+    b >> 31 == 1 && b as i32 <= 0xFF80_0000_u32 as i32 && b != 0x8000_0000
+}
+
+/// The firmware's `powf(x, y)` (its own routine at 0x11A00EBC, built on the ROM's soft-float
+/// operations; spec in re/findings/chain-filters.md §4): Cody & Waite's POWER algorithm in
+/// binary32 with the 16-entry tables [`POW_A1`] / [`POW_A2`]. Every operation, its operand
+/// order and every special case follows the firmware, so the result is bit-identical to it,
+/// including where it is not IEEE `powf` (a negative `x` with a non-integral `y` returns the
+/// bit pattern `0xFFFFFFFF`; zero, infinite and NaN arguments have the firmware's results).
+pub fn powf(x: f32, y: f32) -> f32 {
+    let yb = y.to_bits();
+    if yb & 0x7FFF_FFFF == 0 {
+        return 1.0;
+    }
+    if yb == 1.0f32.to_bits() {
+        return x;
+    }
+    let xb = x.to_bits();
+    if xb & 0x7FFF_FFFF == 0 {
+        return if positive_bits(y) { 0.0 } else { f32::INFINITY };
+    }
+    // A negative x: work on |x|; an integral y gives the result's sign by its parity.
+    let mut odd = false;
+    let mut xa = x;
+    if negative_bits(x) {
+        xa = f32::from_bits(xb ^ 0x8000_0000);
+        if (-2_147_483_648.0..=2_147_483_648.0).contains(&y) {
+            let iy = f2i(y);
+            if (y - i2f(iy)).to_bits() & 0x7FFF_FFFF != 0 {
+                return f32::from_bits(0xFFFF_FFFF);
+            }
+            odd = iy & 1 != 0;
+        }
+    }
+    let signed = |v: f32| if odd { -v } else { v };
+    if xa.to_bits() == F32_INF_BITS {
+        return if positive_bits(y) {
+            signed(f32::INFINITY)
+        } else {
+            0.0
+        };
+    }
+    if xa.to_bits() == 1.0f32.to_bits() {
+        return signed(1.0);
+    }
+
+    // xa = 2^m * g with g in [0.5, 1); p (odd, 1..=15) picks A1[p + 1], the table entry
+    // nearest g from above in steps of 2^(-1/8).
+    let xab = xa.to_bits();
+    let g = f32::from_bits((xab & 0x807F_FFFF) | 0x3F00_0000);
+    let mut p = if a1(9) >= g { 9 } else { 1 };
+    if a1(p + 4) >= g {
+        p += 4;
+    }
+    if a1(p + 2) >= g {
+        p += 2;
+    }
+    // log2(g / A1[p + 1]) = u2, from s = 2 (g - a) / (g + a) and a short odd series.
+    let a = a1(p + 1);
+    let s = (((g - a) - f32::from_bits(POW_A2[(p + 1) >> 1])) / (g + a)) * 2.0;
+    let v = s * s;
+    let r = ((v * f32::from_bits(0x3C4C_E800)) + f32::from_bits(0x3DAA_AAAA)) * v * s;
+    let k = f32::from_bits(0x3EE2_A8ED); // log2(e) - 1
+    let u2 = ((s * k) + ((r * k) + r)) + s;
+    // u1 = m - p/16 (exact in binary32).
+    let m16 = (((xab as i32) >> 23) - 126) << 4;
+    let u1 = i2f(m16 - p as i32) * 0.0625;
+
+    // w = y * (u1 + u2) = iw1 / 16 + w2, carried in pieces whose leading part is a multiple of
+    // 1/16 (REDUCE(v) = trunc(16 v) / 16).
+    let y1 = 0.0625 * modff(y * 16.0).1;
+    let y2 = y - y1;
+    let w = y * u2 + y2 * u1;
+    let w1 = modff(w * 16.0).1 * 0.0625;
+    let w2 = w - w1;
+    let w = y1 * u1 + w1;
+    let w1 = modff(w * 16.0).1 * 0.0625;
+    let w2 = (w - w1) + w2;
+    let w3 = 0.0625 * modff(w2 * 16.0).1;
+    let iw16 = (w3 + w1) * 16.0;
+    let mut iw1 = f2i(iw16);
+    let mut w2 = w2 - w3;
+
+    let nan = iw16.to_bits() & 0x7FFF_FFFF > F32_INF_BITS;
+    if (nan && positive_bits(y) == (1.0 < xa)) || iw1 > 0x7FE {
+        return signed(f32::INFINITY);
+    }
+    if positive_bits(w2) {
+        w2 -= 0.0625;
+        iw1 += 1;
+    }
+    if (nan && negative_bits(y) != (1.0 < xa)) || iw1 < -0x7DF {
+        return 0.0;
+    }
+
+    // 2^(iw1 / 16 + w2) = 2^mp * 2^(-pp / 16) * 2^w2, with 2^w2 - 1 by a polynomial.
+    let mp = if iw1 < 0 { iw1 / 16 } else { iw1 / 16 + 1 };
+    let pp = (mp * 16 - iw1) as usize;
+    let mut z = w2 * f32::from_bits(0x3AAB_1518);
+    for c in [0x3C1D_8D4B, 0x3D63_5837, 0x3E75_FDF0, 0x3F31_7218] {
+        z = (z + f32::from_bits(c)) * w2;
+    }
+    let a = a1(pp + 1);
+    let z = z * a + a;
+    // ADX(z, mp): add mp to the exponent field (wrapping in its 8 bits).
+    let zb = z.to_bits();
+    let exp = (mp as u32).wrapping_add((zb >> 23) & 0xFF) & 0xFF;
+    signed(f32::from_bits((zb & 0x807F_FFFF) | (exp << 23)))
+}
+
 // ---- integer division ---------------------------------------------------------------------
 
 /// `i_div` (0x0402058C): signed `a / b` truncated; `i32::MIN / -1` wraps, `/ 0` gives 0.
@@ -327,6 +493,29 @@ mod tests {
         assert_eq!(accum_div(-ONE, 0), ACCUM_MIN);
         assert_eq!(accum_mul(2 * ONE, 3 * ONE), 6 * ONE);
         assert_eq!(accum_mul(ACCUM_MAX, ACCUM_MAX), ACCUM_MAX);
+    }
+
+    #[test]
+    fn powf_is_close_to_ieee_and_keeps_the_firmware_special_cases() {
+        for (x, y) in [
+            (0.5f32, 1.0 / 200.0),
+            (2.0, 0.5),
+            (10.0, 2.0),
+            (0.5, 3.3),
+            (100.0, -0.25),
+        ] {
+            let (got, want) = (powf(x, y), x.powf(y));
+            assert!(
+                (got - want).abs() <= want * 4.0 * f32::EPSILON,
+                "{x}^{y}: {got} vs {want}"
+            );
+        }
+        assert_eq!(powf(-2.0, 3.0), -8.0);
+        assert_eq!(powf(-2.0, 0.5).to_bits(), 0xFFFF_FFFF);
+        assert_eq!(powf(0.0, -1.0), f32::INFINITY);
+        assert_eq!(powf(7.0, 0.0), 1.0);
+        // 0.5^inf is 2^-127, not 0.
+        assert_eq!(powf(0.5, f32::INFINITY).to_bits(), 0x0040_0000);
     }
 
     #[test]

@@ -152,6 +152,9 @@ stack slot. The code then reads the slot and multiplies it by 0.0625, which is `
 AINT(16v)/16`. R0 is dead afterwards. So the slot receives truncf(x) and R0 returns the fraction,
 exactly as C `modff`. Test: `rom_modff`. The end-to-end test `rom_firmware_powf_matches_host`
 runs the firmware powf for 5 (x, y) pairs and stays within 4 ulp of the host.
+mc-dsp re-expresses the whole firmware powf as `rom::powf` (spec: chain-filters.md §4); it is
+bit-identical to FUN_11a00ebc on ~2 750 pairs (`crates/mc-diff/tests/rom.rs`,
+`firmware_powf_matches_rust`), which also exercises modff, f2i, i2f, f_ge and f_lt through it.
 
 **0x04021854 / 0x040218A0: the int-to-float pair is swapped relative to Task 3.**
 - The powf converts `16*(exponent-126) - p` with 0x04021854 (0x11A01100). That value is negative

@@ -396,6 +396,79 @@ fn float_math_matches_hle() {
     }
 }
 
+/// The firmware's own powf (FUN_11a00ebc, Cody & Waite on the ROM's soft-float routines)
+/// against `rom::powf`: random `(x, y)` pairs and edge values, the one-pole coefficient uses
+/// (`powf(0.5, 1/t)` of the detector setters, `powf(0.5, 8 (1 - k))` of the band-filter
+/// setters), negative bases with integral and non-integral exponents, and overflow/underflow.
+#[test]
+fn firmware_powf_matches_rust() {
+    const POWF: u32 = 0x11A0_0EBC;
+    const POWF_BUDGET: u64 = 20_000;
+    let mut m = machine();
+    let mut pairs: Vec<(f32, f32)> = Vec::new();
+    let edges = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        2.0,
+        -2.0,
+        3.0,
+        -3.0,
+        0.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::MIN_POSITIVE,
+        1e-40,
+        1e30,
+        -1e30,
+        2_147_483_648.0,
+        -2_147_483_648.0,
+        100.0,
+        -0.5,
+    ];
+    for &x in &edges {
+        for &y in &edges {
+            pairs.push((x, y));
+        }
+    }
+    for t in [
+        0.0f32, 0.48, 0.7, 2.36, 5.0, 20.0, 30.0, 100.0, 200.0, 250.0, 360.0, 25_000.0, 250_000.0,
+        1e6, 1e-6,
+    ] {
+        pairs.push((0.5, 1.0 / t));
+    }
+    for i in 0..=127 {
+        let k = i as f32 / 127.0;
+        pairs.push((0.5, (1.0 - k) * 8.0));
+        pairs.push((0.5, 1.0 / k));
+    }
+    let mut rng = Rng(0x9077);
+    for _ in 0..2000 {
+        let x = match rng.below(4) {
+            0 => rng.f32(),
+            1 => -(rng.below(20) as f32),
+            _ => f32::from_bits(rng.next() as u32 & 0x7FFF_FFFF),
+        };
+        let y = match rng.below(4) {
+            0 => rng.f32(),
+            1 => rng.below(64) as f32 - 32.0,
+            2 => f32::from_bits(rng.next() as u32),
+            _ => (rng.next() as i32 as f64 / 2_147_483_648.0 * 300.0) as f32,
+        };
+        pairs.push((x, y));
+    }
+    for (i, &(x, y)) in pairs.iter().enumerate() {
+        let fw = m
+            .call(POWF, &[x.to_bits(), y.to_bits()], POWF_BUDGET)
+            .unwrap();
+        assert_f32("powf", i, (x, y), fw, rom::powf(x, y));
+    }
+}
+
 // ---- integer division --------------------------------------------------------------------
 
 #[test]
