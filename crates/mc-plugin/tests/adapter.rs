@@ -322,11 +322,67 @@ fn adapter_bypass_switch_crossfades() {
             "frame {n} not fully bypassed"
         );
     }
-    for n in 3000 + 480 + 16..5000 {
+    // Release: engine input fades in (480), waits latency + settle (16 + 64), output fades (480).
+    for n in 3000 + 480 + 16 + 64 + 480..5000 {
         assert_eq!(
             (out_l[n], out_r[n]),
             (0.5, 0.5),
             "frame {n} not fully processed"
         );
     }
+}
+
+/// Steady 0.5 on both channels, bypass toggled on and off: the level must stay within 1 dB of
+/// the steady state through both transitions (wet and dry carry the same signal here).
+fn bypass_toggle_level(rate: f32, sizes: &[usize]) {
+    let mut a = HostAdapter::new(DryEngine::default(), rate, 1024);
+    let controls = ControlState::default();
+    let total = rate as usize; // 1 s
+    let (on_at, off_at) = (total / 4, total / 2);
+    let (mut out, mut pos, mut i) = (Vec::new(), 0usize, 0usize);
+    while pos < total {
+        let n = sizes[i % sizes.len()].min(total - pos);
+        let settings = AdapterSettings {
+            bypass: (on_at..off_at).contains(&pos),
+            ..UNITY
+        };
+        let (mut l, mut r) = (vec![0.5f32; n], vec![0.5f32; n]);
+        a.process(&mut l, &mut r, &NO_TRANSPORT, &controls, Actions::empty(), &settings);
+        out.extend(l.iter().zip(&r).map(|(l, r)| (*l, *r)));
+        pos += n;
+        i += 1;
+    }
+    let settle = a.latency_host_samples() as usize + 256;
+    let lo = 0.5 * 10f32.powf(-1.0 / 20.0);
+    let hi = 0.5 * 10f32.powf(1.0 / 20.0);
+    let min = out[settle..].iter().map(|(l, r)| l.min(*r)).fold(f32::MAX, f32::min);
+    let max = out[settle..].iter().map(|(l, r)| l.max(*r)).fold(f32::MIN, f32::max);
+    eprintln!(
+        "{rate} Hz: level range {:+.3} .. {:+.3} dB",
+        20.0 * (min / 0.5).log10(),
+        20.0 * (max / 0.5).log10()
+    );
+    for (n, (l, r)) in out.iter().enumerate().skip(settle) {
+        let dir = if n < off_at { "engage" } else { "release" };
+        assert!(
+            (lo..=hi).contains(l) && (lo..=hi).contains(r),
+            "{rate} Hz, {dir}: frame {n} level {l} {r} ({:.2} dB)",
+            20.0 * (l.min(*r) / 0.5).log10()
+        );
+    }
+}
+
+#[test]
+fn adapter_bypass_toggle_keeps_level_44k1() {
+    bypass_toggle_level(44_100.0, &[512, 511, 1, 300]);
+}
+
+#[test]
+fn adapter_bypass_toggle_keeps_level_48k() {
+    bypass_toggle_level(48_000.0, &[512, 7, 128]);
+}
+
+#[test]
+fn adapter_bypass_toggle_keeps_level_96k() {
+    bypass_toggle_level(96_000.0, &[1024, 333]);
 }

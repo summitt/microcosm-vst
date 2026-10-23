@@ -3,6 +3,8 @@
 //!
 //! Chain: input gain -> sanitise -> mono sum -> host->48 kHz -> 16-frame blocks -> engine
 //! -> 48 kHz->host -> latency FIFO -> bypass crossfade -> output gain.
+//! Bypass is buffered and level-preserving: the output crossfade and the engine-input fade
+//! are sequenced (see `step`) so the latency of the engine path never leaves a gap.
 //! Everything is allocated in [`HostAdapter::new`]; `process` is real-time safe.
 
 use crate::resample::StreamResampler;
@@ -11,6 +13,9 @@ use mc_dsp::{Actions, BlockContext, ControlState, Engine, EngineStatus, BLOCK, S
 
 /// Bypass crossfade length in host samples.
 pub const BYPASS_RAMP: usize = 480;
+/// Extra frames, beyond the latency, the output waits after the engine input is back at full
+/// level before fading from dry to wet (covers the resamplers' filter spread).
+const BYPASS_SETTLE: usize = 64;
 /// Host frames handled per inner step; bounds the intermediate buffers.
 const STEP: usize = 64;
 /// Slack in the output FIFO beyond the latency pre-fill, for resampler output bursts.
@@ -47,8 +52,13 @@ pub struct HostAdapter<E: Engine> {
     dry_line: Vec<[f32; 2]>,
     dry_pos: usize,
     pending: Actions,
-    /// 0 = fully processed, 1 = fully bypassed.
+    /// Output crossfade: 0 = fully processed (wet), 1 = fully bypassed (dry).
     bypass_mix: f32,
+    /// Engine input gain: 1 = full input, 0 = silence (buffered bypass).
+    engine_in: f32,
+    /// Frames `engine_in` has been at 1 (saturating); the output fades back to wet only once
+    /// full-level input has had `latency + BYPASS_SETTLE` frames to reach the output.
+    engine_in_full: usize,
     /// Set by the first `process` call, which starts in its bypass state without a ramp.
     started: bool,
     host_frames: u64,
@@ -107,6 +117,8 @@ impl<E: Engine> HostAdapter<E> {
             dry_pos: 0,
             pending: Actions::empty(),
             bypass_mix: 0.0,
+            engine_in: 1.0,
+            engine_in_full: usize::MAX,
             started: false,
             host_frames: 0,
             engine_frames: 0,
@@ -183,7 +195,10 @@ impl<E: Engine> HostAdapter<E> {
             "host buffer larger than max_block"
         );
         if !self.started {
-            self.bypass_mix = if settings.bypass { 1.0 } else { 0.0 };
+            let b = settings.bypass;
+            self.bypass_mix = if b { 1.0 } else { 0.0 };
+            self.engine_in = if b { 0.0 } else { 1.0 };
+            self.engine_in_full = if b { 0 } else { usize::MAX };
         }
         self.started = true;
         self.pending.insert(actions);
@@ -221,19 +236,33 @@ impl<E: Engine> HostAdapter<E> {
         settings: &AdapterSettings,
     ) {
         let n = left.len();
-        // Bypass mix per frame: 0 = processed, 1 = bypassed, ramping linearly on changes.
+        // Per-frame output crossfade (`mix`: 0 = wet, 1 = dry) and engine input gain (`gain_in`),
+        // sequenced so a steady signal keeps its level (the engine path lags by `latency`):
+        // - engage: the output fades to dry first; only then is the engine input faded out;
+        // - release: the engine input fades in first; the output fades back to wet once that
+        //   full-level input has reached the output (`latency` + settle frames later).
         let mut mix = [0.0f32; STEP];
-        let target = if settings.bypass { 1.0 } else { 0.0 };
+        let mut gain_in = [0.0f32; STEP];
         let ramp = 1.0 / BYPASS_RAMP as f32;
-        for m in &mut mix[..n] {
-            let g = self.bypass_mix;
-            *m = g;
-            self.bypass_mix = if target > g {
-                (g + ramp).min(1.0)
-            } else if target < g {
-                (g - ramp).max(0.0)
+        let wait = self.latency as usize + BYPASS_SETTLE;
+        for i in 0..n {
+            mix[i] = self.bypass_mix;
+            gain_in[i] = self.engine_in;
+            if settings.bypass {
+                if self.bypass_mix < 1.0 {
+                    self.bypass_mix = (self.bypass_mix + ramp).min(1.0);
+                } else {
+                    self.engine_in = (self.engine_in - ramp).max(0.0);
+                }
+            } else if self.engine_in < 1.0 {
+                self.engine_in = (self.engine_in + ramp).min(1.0);
+            } else if self.engine_in_full >= wait {
+                self.bypass_mix = (self.bypass_mix - ramp).max(0.0);
+            }
+            self.engine_in_full = if self.engine_in < 1.0 {
+                0
             } else {
-                g
+                self.engine_in_full.saturating_add(1)
             };
         }
 
@@ -242,8 +271,8 @@ impl<E: Engine> HostAdapter<E> {
             let r = sanitise(right[i] * settings.input_gain);
             self.dry[i] = std::mem::replace(&mut self.dry_line[self.dry_pos], [l, r]);
             self.dry_pos = (self.dry_pos + 1) % self.dry_line.len();
-            // Buffered bypass: the effects get silence while bypassed, faded with the same ramp.
-            let mono = (l + r) * 0.5 * (1.0 - mix[i]);
+            // Buffered bypass: the effects get silence while bypassed.
+            let mono = (l + r) * 0.5 * gain_in[i];
             self.wet[i] = [mono, mono];
         }
 
