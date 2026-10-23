@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bfin-emu", "crates/mc-ref", "crates/mc-dsp", "crates/mc-plugin"]
+members = ["crates/bfin-emu", "crates/mc-ref", "crates/mc-dsp", "crates/mc-plugin", "xtask"]
 
 [workspace.package]
 edition = "2021"
@@ -18,3 +18,8 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# baseview 9a0b42c messages a nil window when the editor view gets focus before it is
+# attached to a window (crash on macOS). See vendor/baseview/PATCHED.md.
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "vendor/baseview" }

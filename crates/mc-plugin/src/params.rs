@@ -1,11 +1,13 @@
 //! Host-visible parameters mirroring the pedal's MIDI CC list. IDs are permanent.
 
+use crate::editor;
 use crate::user_presets::{PresetOps, UserPresets};
 use mc_dsp::{
     looper_speed_ratio, Actions, ControlState, FadeShape, HoldStyle, LoopOrder, PresetId,
     ReverbMode, Subdivision, PRESET_COUNT,
 };
 use nih_plug::prelude::*;
+use nih_plug_egui::EguiState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -141,7 +143,8 @@ pub struct MicrocosmParams {
     #[id = "output_trim"]
     pub output_trim: FloatParam,
 
-    // `editor_state` (persist = "editor-state") joins in Task 6 with nih_plug_egui.
+    #[persist = "editor-state"]
+    pub editor_state: Arc<EguiState>,
     #[persist = "user-presets"]
     pub user_presets: Arc<Mutex<UserPresets>>,
 }
@@ -153,6 +156,7 @@ impl Default for MicrocosmParams {
         let stepped = Arc::new(AtomicBool::new(d.looper_speed_stepped));
         let stepped_cb = stepped.clone();
         let stepped_fmt = stepped.clone();
+        let stepped_parse = stepped.clone();
         Self {
             preset: IntParam::new(
                 "Preset",
@@ -195,7 +199,10 @@ impl Default for MicrocosmParams {
                         looper_speed_ratio(v, stepped_fmt.load(Ordering::Relaxed))
                     )
                 }))
-                .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches('x').parse().ok())),
+                .with_string_to_value(Arc::new(move |s| {
+                    let r = s.trim().trim_end_matches(['x', 'X']).trim().parse().ok()?;
+                    looper_speed_knob(r, stepped_parse.load(Ordering::Relaxed))
+                })),
             looper_speed_stepped: BoolParam::new("Looper Speed Stepped", d.looper_speed_stepped)
                 .with_callback(Arc::new(move |v| stepped_cb.store(v, Ordering::Relaxed))),
             mod_depth: knob("Mod Depth", d.mod_depth),
@@ -224,6 +231,7 @@ impl Default for MicrocosmParams {
             hold_style: EnumParam::new("Hold Style", d.hold_style.into()).non_automatable(),
             input_trim: trim("Input Trim"),
             output_trim: trim("Output Trim"),
+            editor_state: editor::default_state(),
             user_presets: Arc::new(Mutex::new(UserPresets::default())),
         }
     }
@@ -274,6 +282,30 @@ impl MicrocosmParams {
     }
 }
 
+/// Knob value whose `looper_speed_ratio` equals `ratio` (clamped to 0.25..4; in stepped mode
+/// the nearest step). `None` for non-positive or non-finite input.
+pub fn looper_speed_knob(ratio: f32, stepped: bool) -> Option<f32> {
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return None;
+    }
+    let r = ratio.clamp(0.25, 4.0);
+    if stepped {
+        // Steps 0.25, 0.5, 1, 2, 4 (doubling): nearest in log terms, centre of its zone.
+        let i = (r.log2() + 2.0).round().clamp(0.0, 4.0);
+        return Some((i + 0.5) / 5.0);
+    }
+    // Inverse of the continuous curve; 1.0 maps to the middle of its flat zone.
+    Some(if r >= 4.0 {
+        0.85
+    } else if r < 1.0 {
+        0.05 + (r - 0.25) * 0.45 / 0.75
+    } else if r == 1.0 {
+        0.575
+    } else {
+        0.65 + (r - 1.0) * 0.2 / 3.0
+    })
+}
+
 /// Levels of the trigger params at one instant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TriggerLevels {
@@ -286,6 +318,22 @@ pub struct TriggerLevels {
     pub tap: bool,
     pub copy: bool,
     pub save: bool,
+}
+
+impl TriggerLevels {
+    pub fn of(params: &MicrocosmParams) -> Self {
+        Self {
+            record: params.trig_record.value(),
+            play: params.trig_play.value(),
+            overdub: params.trig_overdub.value(),
+            stop: params.trig_stop.value(),
+            erase: params.trig_erase.value(),
+            undo: params.trig_undo.value(),
+            tap: params.trig_tap.value(),
+            copy: params.trig_copy.value(),
+            save: params.trig_save.value(),
+        }
+    }
 }
 
 /// Turns false-to-true transitions of the `trig_*` params into one-shot actions.
@@ -322,17 +370,17 @@ impl TriggerEdges {
         )
     }
 
+    /// Take `now` as the previous levels without firing anything (a trigger left high in a
+    /// recalled session must not fire).
+    pub fn seed(&mut self, now: TriggerLevels) {
+        self.prev = now;
+    }
+
+    pub fn seed_from(&mut self, params: &MicrocosmParams) {
+        self.seed(TriggerLevels::of(params));
+    }
+
     pub fn update(&mut self, params: &MicrocosmParams) -> (Actions, PresetOps) {
-        self.step(TriggerLevels {
-            record: params.trig_record.value(),
-            play: params.trig_play.value(),
-            overdub: params.trig_overdub.value(),
-            stop: params.trig_stop.value(),
-            erase: params.trig_erase.value(),
-            undo: params.trig_undo.value(),
-            tap: params.trig_tap.value(),
-            copy: params.trig_copy.value(),
-            save: params.trig_save.value(),
-        })
+        self.step(TriggerLevels::of(params))
     }
 }

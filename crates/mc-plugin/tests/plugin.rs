@@ -1,0 +1,39 @@
+use mc_plugin::Microcosm;
+use nih_plug::prelude::*;
+
+/// Number of parameter IDs in the Task 4 table.
+const PARAM_COUNT: usize = 40;
+
+#[test]
+fn plugin_metadata() {
+    assert_eq!(Microcosm::NAME, "Microcosm");
+    assert_eq!(Microcosm::VENDOR, "Hologram");
+    assert_eq!(Microcosm::VST3_CLASS_ID, *b"HologramMcosmV01");
+    assert_eq!(Microcosm::default().params().param_map().len(), PARAM_COUNT);
+}
+
+#[test]
+fn status_atomics_round_trip() {
+    use mc_dsp::{BlockContext, EngineStatus, LooperState};
+    use mc_plugin::shared::Shared;
+    let shared = Shared::default();
+    let ctx = BlockContext {
+        tempo_bpm: 97.5,
+        beat: 12.25,
+        playing: true,
+        jumped: false,
+    };
+    let status = EngineStatus {
+        looper: LooperState::Overdubbing,
+        loop_pos_s: 1.5,
+        loop_len_s: 4.0,
+    };
+    shared.status.store_from(&ctx, &status, 123, 0b101);
+    let s = shared.status.load();
+    assert_eq!(s.tempo_bpm, 97.5);
+    assert_eq!(s.beat, 12.25);
+    assert!(s.playing);
+    assert_eq!(s.looper, LooperState::Overdubbing);
+    assert_eq!((s.loop_pos_s, s.loop_len_s), (1.5, 4.0));
+    assert_eq!((s.latency, s.overridden), (123, 0b101));
+}

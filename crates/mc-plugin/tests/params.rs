@@ -1,5 +1,5 @@
-use mc_dsp::{Actions, ControlState, PresetId, ReverbMode, Subdivision};
-use mc_plugin::params::{MicrocosmParams, TriggerEdges, TriggerLevels};
+use mc_dsp::{looper_speed_ratio, Actions, ControlState, PresetId, ReverbMode, Subdivision};
+use mc_plugin::params::{looper_speed_knob, MicrocosmParams, TriggerEdges, TriggerLevels};
 use mc_plugin::user_presets::{
     ControlResolver, PresetClipboard, PresetOps, UserPreset, UserPresets,
 };
@@ -250,4 +250,80 @@ fn loading_user_slot_yields_factory_preset() {
     assert_eq!(c.preset, PresetId(21));
     assert!(presets.saved_controls(PresetId(47)).is_none());
     assert!(presets.saved_controls(PresetId(21)).is_none());
+}
+
+#[test]
+fn trigger_edges_seeded_high_do_not_fire() {
+    // A session saved with a trigger left high must not fire it on recall.
+    let high = TriggerLevels {
+        record: true,
+        save: true,
+        ..Default::default()
+    };
+    let mut e = TriggerEdges::default();
+    e.seed(high);
+    let (a, ops) = e.step(high);
+    assert!(a.is_empty());
+    assert_eq!(ops, PresetOps::default());
+    // A later genuine edge still fires.
+    e.step(TriggerLevels::default());
+    let (a, ops) = e.step(high);
+    assert!(a.contains(Actions::RECORD));
+    assert!(ops.save);
+}
+
+#[test]
+fn trigger_edges_seed_from_params_matches_levels() {
+    let params = MicrocosmParams::default();
+    let mut e = TriggerEdges::default();
+    e.seed_from(&params);
+    assert_eq!(TriggerLevels::of(&params), TriggerLevels::default());
+    assert!(e.update(&params).0.is_empty());
+}
+
+#[test]
+fn looper_speed_knob_inverts_ratio() {
+    for stepped in [false, true] {
+        for r in [0.25f32, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0] {
+            if stepped && (r == 0.75 || r == 3.0) {
+                continue;
+            }
+            let x = looper_speed_knob(r, stepped).unwrap();
+            assert!((0.0..=1.0).contains(&x));
+            let back = looper_speed_ratio(x, stepped);
+            assert!(
+                (back - r).abs() < 1e-4,
+                "stepped={stepped} r={r} x={x} back={back}"
+            );
+        }
+    }
+    // Stepped mode snaps to the nearest step.
+    assert_eq!(
+        looper_speed_ratio(looper_speed_knob(0.9, true).unwrap(), true),
+        1.0
+    );
+    // Out of range clamps; junk is rejected.
+    assert_eq!(
+        looper_speed_ratio(looper_speed_knob(9.0, false).unwrap(), false),
+        4.0
+    );
+    assert_eq!(looper_speed_knob(0.0, false), None);
+    assert_eq!(looper_speed_knob(f32::NAN, true), None);
+}
+
+#[test]
+fn looper_speed_text_entry_sets_matching_ratio() {
+    let params = MicrocosmParams::default();
+    let stepped = params.looper_speed_stepped.value();
+    let n = params
+        .looper_speed
+        .string_to_normalized_value("1.00x")
+        .unwrap();
+    let x = params.looper_speed.preview_plain(n);
+    assert_eq!(looper_speed_ratio(x, stepped), 1.0);
+    let n = params.looper_speed.string_to_normalized_value("2").unwrap();
+    assert_eq!(
+        looper_speed_ratio(params.looper_speed.preview_plain(n), stepped),
+        2.0
+    );
 }
