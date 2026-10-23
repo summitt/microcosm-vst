@@ -717,6 +717,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-dsp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mc-ref"
 version = "0.1.0"
 dependencies = [

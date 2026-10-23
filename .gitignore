@@ -3,3 +3,4 @@ target/
 re/ghidra_project/
 *.wav
 !tests/fixtures/*.wav
+.DS_Store

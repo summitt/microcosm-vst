@@ -1,0 +1,67 @@
+//! The engine trait and its per-block inputs/outputs.
+
+use crate::controls::ControlState;
+use crate::BLOCK;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockContext {
+    pub tempo_bpm: f64,
+    /// Quarter-note beats at the block's first sample.
+    pub beat: f64,
+    pub playing: bool,
+    pub jumped: bool,
+}
+
+/// Bitset of one-shot actions delivered with a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Actions(u16);
+
+impl Actions {
+    pub const TAP: Actions = Actions(1 << 0);
+    pub const REC_PLAY_DUB: Actions = Actions(1 << 1);
+    pub const RECORD: Actions = Actions(1 << 2);
+    pub const PLAY: Actions = Actions(1 << 3);
+    pub const OVERDUB: Actions = Actions(1 << 4);
+    pub const STOP: Actions = Actions(1 << 5);
+    pub const ERASE: Actions = Actions(1 << 6);
+    pub const UNDO: Actions = Actions(1 << 7);
+    pub const BURST_PRESS: Actions = Actions(1 << 8);
+    pub const BURST_RELEASE: Actions = Actions(1 << 9);
+
+    pub fn empty() -> Actions {
+        Actions(0)
+    }
+    pub fn insert(&mut self, other: Actions) {
+        self.0 |= other.0;
+    }
+    pub fn contains(self, other: Actions) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LooperState { Off, Armed, Recording, Playing, Overdubbing, Stopped }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineStatus {
+    pub looper: LooperState,
+    pub loop_pos_s: f32,
+    pub loop_len_s: f32,
+}
+
+pub trait Engine: Send {
+    fn reset(&mut self);
+    /// Extra delay the engine adds, in 48 kHz samples (constant).
+    fn latency(&self) -> u32;
+    fn process_block(
+        &mut self,
+        io: &mut [[f32; 2]; BLOCK],
+        ctx: &BlockContext,
+        controls: &ControlState,
+        actions: Actions,
+    );
+    fn status(&self) -> EngineStatus;
+}

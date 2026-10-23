@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bfin-emu", "crates/mc-ref"]
+members = ["crates/bfin-emu", "crates/mc-ref", "crates/mc-dsp"]
 
 [workspace.package]
 edition = "2021"
@@ -14,3 +14,7 @@ opt-level = 2
 # bfin-emu as well roughly halves the test suite (renders need seconds of firmware audio).
 [profile.dev.package.bfin-emu]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
