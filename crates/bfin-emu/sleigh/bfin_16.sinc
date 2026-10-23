@@ -190,8 +190,10 @@ INSN:"(P5:"^w0_2d^") = [SP++]" is w9_15=2 & w8=0 & w7=1 & w6=0 & w3_5=0 & w0_2d 
 
 # ---- condition code --------------------------------------------------------
 
-INSN:"IF CC" GD "=" GS is w9_15=3 & w8=1 & GD & GS { if (CC == 0) goto inst_next; GD = GS; }
-INSN:"IF !CC" GD "=" GS is w9_15=3 & w8=0 & GD & GS { if (CC != 0) goto inst_next; GD = GS; }
+# bfin-emu: the skipped move branches to a label of its own, not to inst_next, so that at a loop
+# bottom the loop-back (bfin_loop.sinc) still runs when the condition is false.
+INSN:"IF CC" GD "=" GS is w9_15=3 & w8=1 & GD & GS { if (CC == 0) goto <skip>; GD = GS; <skip> }
+INSN:"IF !CC" GD "=" GS is w9_15=3 & w8=0 & GD & GS { if (CC != 0) goto <skip>; GD = GS; <skip> }
 
 # Data-register compares also set AZ, AN and AC0 from src - dst; pointer
 # compares only set CC.

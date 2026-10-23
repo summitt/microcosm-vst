@@ -272,3 +272,20 @@ That is about 45 s per case in release: pre-roll, 1 056 blocks and Ghidra start-
   (default) by `mul_fr_t_matches_emulator_mult32` in `crates/mc-diff/tests/rom.rs`);
   `fixed::mul_fr` keeps the PRM's saturating corner for reference only. Resolving the risk
   needs hardware or the PRM's Mult32 rounding table.
+- **Fixed (Plan 3 Task 6): a conditional move at a hardware-loop bottom ended the loop.** The
+  SLEIGH for `IF CC Dreg = Dreg` / `IF !CC ...` (`crates/bfin-emu/sleigh/bfin_16.sinc`) skipped
+  the move with `goto inst_next`; built inside a loop-bottom root constructor
+  (`bfin_loop.sinc`), that branch also skipped the loop-back, so the loop ended on the first
+  pass whose condition was false. On the hardware the sequencer loops back at LBn whatever the
+  bottom instruction does. The move now branches to a label of its own. Five loops in the
+  firmware end in a conditional move (bottoms 0x080D64EA, 0x080D65C8, 0x080F1E2C, 0x080F39A4,
+  0x11A029DE). The two in FUN_080d64ac (knob zones) give the same result either way (monotone
+  thresholds); 0x11A029DE is the loop-level ramp in FUN_11a027f0, which ran one pass instead of
+  15 while the ramp rose or was settled: it left obj+0x1144 unchanged, wrote only 2 of the 16
+  words of obj+0x114C, and stored the ramp value into obj+0x110C (the output-copy selector) every
+  block (re/findings/chain-gains.md §8). The 0x080F… loops were not examined. Both sides of this
+  self-check build the same spec, so it could not see the fault; the regression test is
+  `false_conditional_move_at_loop_bottom_loops_back` in `crates/bfin-emu/tests/decode.rs` (the
+  firmware loop itself). After the fix `callback_matches_ghidra_pcode_emulator` still passes
+  (Ghidra compiles the new construct) and the mc-diff fixtures were rebuilt (Tasks 4–5 still
+  bit-exact).

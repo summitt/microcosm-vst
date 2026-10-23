@@ -460,3 +460,31 @@ fn zero_trip_inner_loop_at_shared_bottom_services_lc0() {
         assert_eq!((m.reg(Reg::LC0), m.reg(Reg::LC1)), (0, 0));
     }
 }
+
+/// A conditional move whose condition is false at a loop bottom still loops back (PRM: the
+/// sequencer loops back whenever PC == LBn and LCn > 1; the bottom instruction's own effect does
+/// not matter). Firmware loop 0x11A029C0-0x11A029DE (the loop-level ramp in FUN_11a027f0) ends in
+/// `IF CC R0 = R7`, false while the ramp rises or is settled: the 15-pass loop must store 15 words
+/// either way.
+#[test]
+fn false_conditional_move_at_loop_bottom_loops_back() {
+    const BUF: u32 = 0x0800_4000;
+    for (x, t) in [(0, 0x4000_0000), (0x10, 0x10), (0x4000_0000, 0)] {
+        let mut m = Machine::load_elf(elf()).unwrap();
+        assert_eq!(m.disasm(0x11A0_29DE).unwrap().0, "IF CC R0 = R7");
+        m.set_reg(Reg::P(1), BUF);
+        m.set_reg(Reg::R(0), x as u32);
+        m.set_reg(Reg::R(1), t as u32);
+        m.set_reg(Reg::R(2), 0x51_EB85);
+        m.set_reg(Reg::R(3), (-0x51_EB85i32) as u32);
+        m.set_pc(0x11A0_29C0);
+        let mut steps = 0;
+        while m.pc() != 0x11A0_29E0 {
+            m.step().unwrap();
+            steps += 1;
+            assert!(steps < 1000, "loop never exits");
+        }
+        assert_eq!(m.reg(Reg::P(1)), BUF + 15 * 4, "x {x:#x}, target {t:#x}");
+        assert_eq!(m.reg(Reg::LC0), 0, "x {x:#x}, target {t:#x}");
+    }
+}
