@@ -1,29 +1,106 @@
-//! Editor (stub): an empty 900x660 window filled with the panel background colour.
+//! Editor: branded 900x660 egui window. This task draws the static frame (panel, logos, bank
+//! boxes, empty info strip); knobs and interactive parts come later and use `layout`/`theme`.
+
+pub mod assets;
+pub mod layout;
+pub mod theme;
 
 use crate::params::MicrocosmParams;
+use layout::Control;
+use mc_dsp::{Category, Effect};
 use nih_plug::prelude::Editor;
-use nih_plug_egui::egui::{self, Color32};
+use nih_plug_egui::egui::{
+    self, epaint::Vertex, Align2, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
+};
 use nih_plug_egui::{create_egui_editor, EguiState};
 use std::sync::Arc;
 
-pub const WINDOW_W: u32 = 900;
-pub const WINDOW_H: u32 = 660;
-/// Panel background (top of the mockup's panel gradient).
-const BACKGROUND: Color32 = Color32::from_rgb(0xe9, 0xed, 0xf2);
-
 pub fn default_state() -> Arc<EguiState> {
-    EguiState::from_size(WINDOW_W, WINDOW_H)
+    EguiState::from_size(theme::WINDOW_W as u32, theme::WINDOW_H as u32)
 }
 
 pub fn create(params: Arc<MicrocosmParams>) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        (),
-        |_, _| {},
-        |ctx, _setter, _| {
+        None::<assets::Logos>,
+        |ctx, logos| *logos = assets::Logos::load(ctx),
+        |ctx, _setter, logos| {
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(BACKGROUND))
-                .show(ctx, |_| {});
+                .frame(egui::Frame::NONE.fill(theme::PANEL_TOP))
+                .show(ctx, |ui| {
+                    let painter = ui.painter();
+                    paint_frame(painter, logos.as_ref());
+                });
         },
     )
+}
+
+fn paint_frame(p: &Painter, logos: Option<&assets::Logos>) {
+    let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(theme::WINDOW_W, theme::WINDOW_H));
+    p.add(Shape::mesh(gradient(full)));
+
+    p.rect_filled(layout::rect(Control::Strip), 0.0, theme::STRIP_BG);
+
+    if let Some(l) = logos {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let m = Rect::from_min_size(Pos2::new(24.0, 46.0), egui::vec2(88.0, 59.0));
+        p.rect_filled(m.expand(4.0), 6.0_f32, theme::LOGO_PLATE);
+        p.image(l.microcosm.id(), m, uv, egui::Color32::WHITE);
+        let h = Rect::from_min_size(Pos2::new(700.0, 62.0), egui::vec2(170.0, 20.0));
+        p.rect_filled(h.expand(5.0), 5.0_f32, theme::LOGO_PLATE);
+        p.image(l.hologram.id(), h, uv, egui::Color32::WHITE);
+    }
+
+    for cat in [Category::MicroLoop, Category::Granules, Category::Glitch, Category::Multidelay] {
+        paint_bank(p, cat);
+    }
+}
+
+fn paint_bank(p: &Painter, cat: Category) {
+    let b = layout::bank_box(cat);
+    p.rect_stroke(b, 6.0_f32, Stroke::new(1.5_f32, theme::BANK_OUTLINE), StrokeKind::Inside);
+    p.text(
+        b.min + egui::vec2(8.0, 4.0),
+        Align2::LEFT_TOP,
+        cat.name(),
+        FontId::proportional(11.0),
+        theme::INK,
+    );
+    let mut rows: Vec<(Control, &str)> = Effect::ALL
+        .iter()
+        .filter(|e| e.category() == cat)
+        .map(|e| (Control::BankLed(*e), e.name()))
+        .collect();
+    if cat == Category::Multidelay {
+        rows.push((Control::UserLed, "USER"));
+    }
+    // Mockup order within a bank (the layout owns the slot of each effect).
+    rows.sort_by(|a, b| {
+        let (ra, rb) = (layout::rect(a.0).min.y, layout::rect(b.0).min.y);
+        ra.partial_cmp(&rb).unwrap()
+    });
+    for (c, label) in rows {
+        let r = layout::rect(c);
+        p.circle_filled(r.left_center() + egui::vec2(6.0, 0.0), 4.0, theme::LED_OFF);
+        p.text(
+            r.left_center() + egui::vec2(18.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(10.0),
+            theme::INK,
+        );
+    }
+}
+
+/// Diagonal (top-left to bottom-right) two-colour gradient over `r`.
+fn gradient(r: Rect) -> Mesh {
+    let mut m = Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    let c = [theme::PANEL_TOP, theme::PANEL_TOP.lerp_to_gamma(theme::PANEL_BOTTOM, 0.5_f32), theme::PANEL_TOP.lerp_to_gamma(theme::PANEL_BOTTOM, 0.5_f32), theme::PANEL_BOTTOM];
+    let pts = [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()];
+    for (pos, color) in pts.iter().zip(c) {
+        m.vertices.push(Vertex { pos: *pos, uv, color });
+    }
+    m.indices.extend([0, 1, 2, 1, 2, 3]);
+    m
 }
