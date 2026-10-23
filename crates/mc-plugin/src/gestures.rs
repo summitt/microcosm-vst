@@ -234,16 +234,25 @@ impl Selector {
 
 #[derive(Debug, Default)]
 pub struct Shift {
-    held: bool,
+    latched: bool,
 }
 
 impl Shift {
-    /// Tapping SELECT does nothing beyond the held flag (no tempo mode).
+    /// Each press of the on-screen SELECT/SHIFT button toggles the Shift layer
+    /// (user's choice; there is no tempo mode to select).
     pub fn button(&mut self, g: Gesture, _now_ms: u64) {
-        self.held = g == Gesture::Down;
+        if g == Gesture::Down {
+            self.latched = !self.latched;
+        }
     }
 
+    /// Whether the on-screen button has the Shift layer latched on.
+    pub fn latched(&self) -> bool {
+        self.latched
+    }
+
+    /// The keyboard Shift key works while held, on top of the latch.
     pub fn active(&self, keyboard_shift: bool) -> bool {
-        self.held || keyboard_shift
+        self.latched || keyboard_shift
     }
 }

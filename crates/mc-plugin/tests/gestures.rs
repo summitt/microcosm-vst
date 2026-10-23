@@ -130,14 +130,23 @@ fn selector_rotate_wraps() {
 }
 
 #[test]
-fn shift_from_button_or_keyboard() {
+fn shift_button_toggles_keyboard_is_momentary() {
     let mut sh = Shift::default();
     assert!(!sh.active(false));
+    // First click latches the Shift layer on; releasing keeps it on.
     sh.button(Gesture::Down, 0);
     assert!(sh.active(false));
     sh.button(Gesture::Up, 100);
+    assert!(sh.active(false));
+    assert!(sh.latched());
+    // Second click turns it off again.
+    sh.button(Gesture::Down, 500);
+    sh.button(Gesture::Up, 600);
     assert!(!sh.active(false));
+    assert!(!sh.latched());
+    // The keyboard Shift key works while held, without latching.
     assert!(sh.active(true));
+    assert!(!sh.latched());
 }
 
 

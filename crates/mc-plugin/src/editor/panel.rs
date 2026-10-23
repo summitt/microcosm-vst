@@ -361,9 +361,9 @@ impl Panel {
         if u {
             shift.button(Gesture::Up, now_ms);
         }
-        let held = self.shift_down;
+        let on = shift.latched();
         let p = ui.painter();
-        p.circle_filled(r.center(), 11.0, if held { theme::LED_AMBER } else { Color32::from_rgb(0xf5, 0xf5, 0xf5) });
+        p.circle_filled(r.center(), 11.0, if on { theme::LED_AMBER } else { Color32::from_rgb(0xf5, 0xf5, 0xf5) });
         p.circle_stroke(r.center(), 11.0, Stroke::new(2.0_f32, Color32::from_rgb(0x6b, 0x71, 0x7b)));
         let x = r.max.x + 10.0;
         let y = r.center().y;
@@ -373,7 +373,7 @@ impl Panel {
         let tempo = Pos2::new(x + 154.0, y);
         led(p, tempo, 4.0, Color32::from_rgb(0xb4, 0xb9, 0xc6), false);
         p.text(tempo + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, "TEMPO", FontId::proportional(9.0), theme::INK_SECONDARY);
-        resp.on_hover_text("Hold for the Shift layer (or hold the Shift key)");
+        resp.on_hover_text("Click to toggle the Shift layer (or hold the Shift key)");
         let tip = ui.interact(
             Rect::from_center_size(tempo + egui::vec2(24.0, 0.0), egui::vec2(60.0, 16.0)),
             egui::Id::new("tempo_led"),
