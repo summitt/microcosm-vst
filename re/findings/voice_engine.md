@@ -33,7 +33,7 @@ Order observed:
    `+0x740/744/748`; `rom_vec_0401acfc` reduction → onset level.
 7. Effect: `vtbl[2](0x11902D38[0], buf)` = **granular engine `FUN_080BA72C`**, wet into `iVar29` buffer; then
    `FUN_11A06D34(audio+0x1700, …)` band filter on the wet signal.
-8. `FUN_11A08298(audio+0x238, L, R, …+0x140000)` — modulated delay (pitch modulation) — inferred.
+8. `FUN_11A08298(audio+0x238, L, R, …+0x140000)` — modulated delay (pitch modulation) — confirmed, see `chain-pitch-mod.md`.
 9. `FUN_11A06D34(audio+0x173C, …)` and `FUN_11A02C94(audio, …)` — reverb candidate (690 bytes) — not yet read.
 10. Post-FX looper (`vtbl[2](0x11902B4C, audio+0xFEC)`), loop level, mix crossfade, output gains, output DMA.
 

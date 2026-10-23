@@ -6,3 +6,4 @@ pub mod envelope;
 pub mod gains;
 pub mod input;
 pub mod lowpass;
+pub mod pitch_mod;

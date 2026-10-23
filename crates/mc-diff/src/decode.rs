@@ -7,6 +7,7 @@ use mc_dsp::chain::envelope::{Detector, EnvelopeFollower};
 use mc_dsp::chain::gains::{Gains, Ramp, Smoother, STEP_FAST, STEP_SLOW};
 use mc_dsp::chain::input::{FirState, InputStage, FIR_LEN};
 use mc_dsp::chain::lowpass::ResonantFilter;
+use mc_dsp::chain::pitch_mod::{PitchMod, DELAY_LEN};
 
 /// Address of the first `fir_fr32` state of the input stage (the second codec word's channel);
 /// the first word's state follows at +0xA0. Each is `{h, d, p, k, l}` (5 words) followed by its
@@ -229,4 +230,67 @@ pub fn decode_resonant_filter(bytes: &[u8]) -> ResonantFilter {
         coef_level: float(bytes, 0xCC),
         cutoff: float(bytes, 0xD4),
     }
+}
+
+/// Size of the pitch-modulation struct (audio obj+0x238 and +0x42C).
+pub const PITCH_MOD_LEN: usize = 0x1F4;
+/// Size of a pitch modulation's delay line: 512 left words, then 512 right words (at
+/// `*(audio obj+0x1118) + 0x140000` for the global instance, `+ 0x141000` for the reverb's).
+pub const PITCH_MOD_DELAY_LEN: usize = 8 * DELAY_LEN;
+
+/// Byte ranges of the pitch-modulation struct that [`decode_pitch_mod`] reads; the rest (the
+/// vtable at +0x00 and the fields only the variant FUN_11A07E40 uses) is not modelled.
+pub const PITCH_MOD_FIELDS: [(usize, usize); 16] = [
+    (0x04, 0x08),   // depth_fr
+    (0x1C, 0x20),   // read_pos
+    (0x2C, 0x30),   // rate_now
+    (0x34, 0x3C),   // depth_target, rate
+    (0x40, 0x4C),   // phase_copy, write, frac
+    (0x50, 0x5C),   // offset, offset_sign, depth_now
+    (0x60, 0x68),   // center, mix
+    (0x6C, 0x70),   // prev_sine
+    (0x70, 0x78),   // depth, rate_hz
+    (0x98, 0x9C),   // sine
+    (0xAC, 0xB0),   // phase
+    (0xBC, 0xC0),   // rate_alt
+    (0xC4, 0xC8),   // lfo_level
+    (0xD0, 0xD4),   // depth_x128
+    (0xD8, 0xDC),   // depth_x64
+    (0x1EC, 0x1F4), // out_l, out_r
+];
+
+/// A pitch modulation (re/findings/chain-pitch-mod.md §4) from its 0x1F4 struct bytes and its
+/// 0x1000-byte delay line.
+pub fn decode_pitch_mod(bytes: &[u8], delay: &[u8]) -> PitchMod {
+    let mut p = PitchMod::new();
+    p.depth_fr = word(bytes, 0x04);
+    p.read_pos = word(bytes, 0x1C);
+    p.rate_now = word(bytes, 0x2C);
+    p.depth_target = word(bytes, 0x34);
+    p.rate = word(bytes, 0x38);
+    p.phase_copy = word(bytes, 0x40);
+    p.write = word(bytes, 0x44);
+    p.frac = word(bytes, 0x48);
+    p.offset = word(bytes, 0x50);
+    p.offset_sign = word(bytes, 0x54);
+    p.depth_now = word(bytes, 0x58);
+    p.center = word(bytes, 0x60);
+    p.mix = word(bytes, 0x64);
+    p.prev_sine = word(bytes, 0x6C);
+    p.depth = float(bytes, 0x70);
+    p.rate_hz = float(bytes, 0x74);
+    p.sine = word(bytes, 0x98);
+    p.phase = word(bytes, 0xAC);
+    p.rate_alt = word(bytes, 0xBC);
+    p.lfo_level = float(bytes, 0xC4);
+    p.depth_x128 = float(bytes, 0xD0);
+    p.depth_x64 = float(bytes, 0xD8);
+    p.out_l = word(bytes, 0x1EC);
+    p.out_r = word(bytes, 0x1F0);
+    for (c, line) in p.delay.iter_mut().enumerate() {
+        for (i, w) in line.iter_mut().enumerate() {
+            *w = word(delay, 4 * (c * DELAY_LEN + i));
+        }
+    }
+    p
 }
