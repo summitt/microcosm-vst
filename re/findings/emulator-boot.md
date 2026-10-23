@@ -98,6 +98,11 @@ FreeRTOS tasks after boot, from `boot::tasks`, which walks pxReadyTasksLists at 
 
    It finally reaches `vTaskDelayUntil(&x, 0xFFFFFFFF)` (hooked: returns), after which the body
    returns.
+8. **Power-up control state (Task 7).** `boot::run` then runs the first 1 ms RTOS timer tick
+   (`boot::timer_tick`, which enters normal mode and requests the power-up preset 20) and silent
+   audio blocks with their ticks until the control layer has scanned every pot once (93 blocks).
+   Details: `midi-input.md` §3. The figures above (instruction counts, "no task other than
+   Init_Task runs") describe the state before this step.
 
 ## Stubs (HLE) used by boot
 

@@ -12,10 +12,10 @@ fn cc(m: &mut Machine, num: u8, val: u8) {
     bfin_emu::midi::cc(m, num, val).unwrap();
 }
 
-/// The post-boot firmware is bypassed (true-bypass relay, DSP output muted) with Mix at its
-/// power-up default (fully wet), and no preset effect running, so it outputs silence for any
-/// input (`post_boot_state_is_bypassed`). The fixture engages the effect (CC 102 = 127) and sets
-/// Mix fully dry (CC 9 = 0) through the firmware's own MIDI handler, so the dry path is audible.
+/// The post-boot firmware is bypassed (true-bypass relay, DSP output muted), so it outputs
+/// silence for any input (`post_boot_state_is_bypassed`). The fixture engages the effect
+/// (CC 102 = 127) and sets Mix fully dry (CC 9 = 0; also the power-up value, re/findings/
+/// midi-input.md) through the firmware's MIDI input, so the dry path is audible.
 fn boot() -> Machine {
     let mut m = boot::boot(&elf()).unwrap();
     cc(&mut m, 102, 127);
@@ -58,8 +58,7 @@ fn block_cost_is_bounded() {
     assert!(m.insn_count() - c0 < 200_000);
 }
 
-/// Without the fixture's CCs (pedal bypassed, Mix fully wet, no effect running) the output is
-/// silent even for a full-scale input.
+/// Without the fixture's CCs (pedal bypassed) the output is silent even for a full-scale input.
 #[test]
 fn post_boot_state_is_bypassed() {
     let mut m = boot::boot(&elf()).unwrap();

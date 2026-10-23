@@ -37,19 +37,63 @@ fn render(input: &Path, out: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
-/// One boot covers silence-in/silence-out length, tail, and mono input.
+/// A 220 Hz + 330 Hz tone with a pluck envelope every 250 ms, `secs` long, scaled by `gain`.
+fn plucks(secs: f32, gain: f32) -> Vec<f32> {
+    (0..(secs * 48_000.0) as usize)
+        .map(|n| {
+            let t = (n % 12_000) as f32 / 48_000.0;
+            let w = |f: f32| (2.0 * std::f32::consts::PI * f * t).sin();
+            gain * (0.6 * w(220.0) + 0.4 * w(330.0)) * (-t * 4.0).exp()
+        })
+        .collect()
+}
+
+/// Mix fully dry (the firmware's dry gain fades in over the first 0.5 s).
+const DRY: &[&str] = &["--midi", "cc:9=0", "--tail-secs", "0.25"];
+
+/// Silent input gives exactly silent output (no dither, noise or DC), with the input length
+/// plus the tail.
 #[test]
-fn silence_and_mono() {
+fn silence_in_silence_out() {
     let d = tempfile::tempdir().unwrap();
     let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
-    write_wav(&i, 48_000, 1, &vec![0.0; 48_000]);
-    let r = render(&i, &o, &[]);
+    write_wav(&i, 48_000, 1, &vec![0.0; 24_000]);
+    let r = render(&i, &o, &["--tail-secs", "0.5"]);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let (spec, s) = read_wav(&o);
     assert_eq!((spec.channels, spec.sample_rate), (2, 48_000));
     assert_eq!(spec.sample_format, hound::SampleFormat::Float);
-    assert_eq!(s.len(), 2 * 3 * 48_000);
+    assert_eq!(s.len(), 2 * 48_000);
     assert!(s.iter().all(|&x| x == 0.0));
+}
+
+/// A mono input feeds both firmware input words; the (dry) output is the same on both
+/// channels, audible, and is the inverted, 17-sample-late input (re/findings/audio-io.md).
+#[test]
+fn mono_input_duplicated() {
+    let d = tempfile::tempdir().unwrap();
+    let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
+    let x = plucks(1.0, 0.5);
+    write_wav(&i, 48_000, 1, &x);
+    let r = render(&i, &o, DRY);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let (spec, s) = read_wav(&o);
+    assert_eq!((spec.channels, spec.sample_rate), (2, 48_000));
+    assert_eq!(s.len(), 2 * 60_000);
+    assert!(s.chunks(2).all(|f| f[0] == f[1]));
+    let late: Vec<f32> = s
+        .chunks(2)
+        .map(|f| f[0])
+        .skip(36_000)
+        .take(12_000)
+        .collect();
+    assert!(late.iter().any(|v| v.abs() > 0.1), "inaudible");
+    let corr: f32 = (0..12_000 - 17).map(|n| x[36_000 + n] * late[n + 17]).sum();
+    let energy: f32 = (0..12_000 - 17).map(|n| x[36_000 + n].powi(2)).sum();
+    assert!(
+        corr < -0.9 * energy,
+        "not -input delayed 17: {corr} vs {energy}"
+    );
 }
 
 #[test]
@@ -63,26 +107,75 @@ fn rejects_44k1() {
 }
 
 #[test]
-fn midi_not_yet_supported() {
+fn rejects_bad_midi() {
     let d = tempfile::tempdir().unwrap();
     let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
     write_wav(&i, 48_000, 1, &[0.0; 100]);
-    let r = render(&i, &o, &["--midi", "cc 1 2"]);
-    assert!(!r.status.success());
-    assert!(String::from_utf8_lossy(&r.stderr).contains("not yet supported"));
+    for (bad, msg) in [("cc 1 2", "bad --midi event"), ("@5:pc:1", "after the end")] {
+        let r = render(&i, &o, &["--midi", bad]);
+        assert!(!r.status.success());
+        assert!(String::from_utf8_lossy(&r.stderr).contains(msg), "{bad}");
+    }
 }
 
+#[test]
+fn help_explains_power_up_state() {
+    let r = Command::new(env!("CARGO_BIN_EXE_mc-ref"))
+        .args(["render", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&r.stdout);
+    assert!(help.contains("Power-up state"), "{help}");
+    assert!(help.contains("--midi"));
+}
+
+/// Two renders of an audible input are byte-identical.
 #[test]
 fn deterministic() {
     let d = tempfile::tempdir().unwrap();
     let i = d.path().join("in.wav");
-    let mut x = vec![0.0f32; 2 * 48_000];
-    x[100] = 0.5;
+    let mut x = plucks(1.0, 0.4);
+    x[100] = 0.9;
     write_wav(&i, 48_000, 1, &x);
     let (o1, o2) = (d.path().join("o1.wav"), d.path().join("o2.wav"));
-    assert!(render(&i, &o1, &[]).status.success());
-    assert!(render(&i, &o2, &[]).status.success());
+    assert!(render(&i, &o1, DRY).status.success());
+    assert!(render(&i, &o2, DRY).status.success());
     assert_eq!(std::fs::read(&o1).unwrap(), std::fs::read(&o2).unwrap());
+    assert!(read_wav(&o1).1.iter().any(|v| v.abs() > 0.1), "inaudible");
+}
+
+/// A stereo input beyond full scale is clipped to full scale on the way in (the firmware also
+/// clamps its input at -0.3 dBFS); the output stays within [-1, 1] and is loud.
+#[test]
+fn saturation() {
+    let d = tempfile::tempdir().unwrap();
+    let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
+    let x: Vec<f32> = plucks(1.0, 3.0).into_iter().flat_map(|v| [v, v]).collect();
+    write_wav(&i, 48_000, 2, &x);
+    let r = render(&i, &o, DRY);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let s = read_wav(&o).1;
+    assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    let peak = s.iter().skip(2 * 36_000).fold(0f32, |a, v| a.max(v.abs()));
+    assert!(peak > 0.9, "peak {peak}");
+}
+
+/// A preset render: fully wet, knobs at mid, program 20 (MOSAIC A, manual PC #21) requested at
+/// the start and loaded ~2 s in (the power-up load). The effect's output is audible and stereo
+/// (the dry path is identical on both channels).
+#[test]
+fn preset_render_is_audible() {
+    let d = tempfile::tempdir().unwrap();
+    let (i, o) = (d.path().join("in.wav"), d.path().join("out.wav"));
+    write_wav(&i, 48_000, 1, &plucks(3.25, 0.5));
+    let midi = "cc:9=127,cc:6=64,cc:7=64,cc:8=64,cc:10=64,cc:11=64,cc:12=64,pc:20";
+    let r = render(&i, &o, &["--midi", midi, "--tail-secs", "0.25"]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let s = read_wav(&o).1;
+    let last: Vec<&[f32]> = s.chunks(2).skip(2 * 48_000 + 24_000).collect();
+    let energy: f32 = last.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum();
+    assert!(energy > 1.0, "energy {energy}");
+    assert!(last.iter().any(|f| f[0] != f[1]), "not stereo");
 }
 
 /// Run in release: `cargo test --release -p mc-ref -- --ignored`

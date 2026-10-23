@@ -1,8 +1,10 @@
 //! Boots the firmware to its post-init state: the C runtime and global constructors run from
-//! the ELF entry, `main` runs until it hands over to the FreeRTOS scheduler, and then the
-//! Init_Task body runs to completion on its own task stack. The scheduler is never started; no
-//! task other than Init_Task runs. Every stub and the boot sequence are documented in
-//! `re/findings/emulator-boot.md`.
+//! the ELF entry, `main` runs until it hands over to the FreeRTOS scheduler, then the
+//! Init_Task body runs to completion on its own task stack, then the first RTOS timer tick runs
+//! ([`timer_tick`]) and silent audio blocks run until the control layer has scanned the pots
+//! once (~30 ms, see `settle_pots`). The scheduler is never started; besides Init_Task only the
+//! Audio_Process loop and the timer callback run during boot. Every stub and the boot sequence
+//! are documented in `re/findings/emulator-boot.md`.
 //!
 //! FreeRTOS objects (tasks, queues, semaphores, timers) are created by the firmware's own
 //! FreeRTOS code, which works before the scheduler starts; only the calls that would block or
@@ -147,7 +149,51 @@ pub fn run(m: &mut Machine) -> anyhow::Result<()> {
     m.set_reg(Reg::FP, 0);
     m.call(INIT_TASK, &[0], INIT_TASK_BUDGET)
         .context("Init_Task (FUN_080e0d68)")?;
+    // The first 1 ms tick after the scheduler starts: the control layer enters normal mode
+    // (power-up preset, knob state) before anything else can reach it, as on the pedal.
+    timer_tick(m).context("first RTOS timer tick (FUN_080e0bf0)")?;
+    settle_pots(m).context("power-up pot scan")?;
     Ok(())
+}
+
+/// Knob objects (8 pointers at 0x0800D860; struct layout in re/findings/controls.md).
+const KNOBS: u32 = 0x0800_D860;
+const KNOB_COUNT: u32 = 8;
+/// Knob +0x22: pot reading at the previous scan, 0x472 until the first scan.
+const KNOB_LAST_POT: u32 = 0x22;
+const POT_NEVER_READ: u16 = 0x472;
+/// The first scan comes ~31 ticks after power-up (observed: block 92).
+const SETTLE_MAX_BLOCKS: usize = 1_000;
+
+/// Runs silent audio blocks (with their control ticks) until the control layer has scanned every
+/// pot once. The normal-mode tick reads the pots every 11 ticks (FUN_080d93b8 ->
+/// FUN_080d8f94); a pot never read before (+0x22 = 0x472) counts as moved, so the first scan
+/// sets every knob to its pot position and would overwrite a MIDI CC sent before it. On the
+/// pedal that scan happens ~30 ms after power-up, before any MIDI can matter; here the pots read
+/// 0 (the IO Handler task that samples them never runs), so every knob ends fully
+/// counter-clockwise (Mix fully dry).
+fn settle_pots(m: &mut Machine) -> Result<(), EmuError> {
+    for _ in 0..SETTLE_MAX_BLOCKS {
+        if pots_scanned(m)? {
+            return Ok(());
+        }
+        crate::audio::process_block(m, &[[0; 2]; crate::audio::FRAMES])?;
+    }
+    Err(EmuError::Firmware {
+        pc: m.pc(),
+        msg: format!("pots not scanned after {SETTLE_MAX_BLOCKS} blocks"),
+    })
+}
+
+fn pots_scanned(m: &Machine) -> Result<bool, EmuError> {
+    for i in 0..KNOB_COUNT {
+        let knob = m.try_read_u32(KNOBS + 4 * i)?;
+        let b = m.try_read_bytes(knob + KNOB_LAST_POT, 2)?;
+        if u16::from_le_bytes([b[0], b[1]]) == POT_NEVER_READ {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Loads the firmware, maps the rest of L1, installs the ROM, boot and RTOS hooks and the MMR
@@ -275,4 +321,72 @@ pub fn tasks(m: &Machine) -> Result<Vec<Task>, EmuError> {
         }
     }
     Ok(out)
+}
+
+/// Initial frame pxPortInitialiseStack builds below a task's stack top (left intact by
+/// [`run_task_iteration`], so [`tasks`] keeps working).
+const TASK_FRAME: u32 = 0xC0;
+/// A task prologue (LINK, loading its pointer registers) runs in a few instructions.
+const PROLOGUE_BUDGET: u64 = 100;
+
+/// Runs one iteration of a FreeRTOS task's endless loop, as the scheduler would after the task's
+/// blocking call returns: from the task function `entry`, on the task's own stack (below its
+/// initial frame), through the prologue to `loop_top`, then once around the loop back to
+/// `loop_top`. Blocking calls in the loop are the [`RTOS_HOOKS`] (a semaphore take succeeds at
+/// once), so each iteration does the work of one wake-up.
+pub(crate) fn run_task_iteration(
+    m: &mut Machine,
+    entry: u32,
+    loop_top: u32,
+    budget: u64,
+) -> Result<(), EmuError> {
+    enter_task_stack(m, entry)?;
+    m.set_pc(entry);
+    m.run_until(loop_top, PROLOGUE_BUDGET)?;
+    m.step()?; // leave the loop top so that run_until stops at the next arrival
+    m.run_until(loop_top, budget)
+}
+
+/// The FreeRTOS software timer "AutoReload" (handle at 0x080120B4) that `main` creates with a
+/// period of 1 tick and Init_Task starts; its callback FUN_080e0bf0 drives the control layer:
+/// every tick it calls the tempo clock FUN_080da01e(app, _, 4) (which runs the current mode's
+/// tick, slot +0x18: pending preset loads, preset step clock, envelope/level logic), and every
+/// 12th tick FUN_080d77dc. The very first tick enters normal mode (FUN_080de74e: power-up
+/// preset 20, knob-derived gains). See re/findings/midi-input.md.
+const TIMER_HANDLE: u32 = 0x0801_20B4;
+const TIMER_CALLBACK: u32 = 0x080E_0BF0;
+/// One callback costs ~500-10 000 instructions (~30 000 for the first).
+const TIMER_BUDGET: u64 = 10_000_000;
+/// The task the callback borrows a stack from (see [`timer_tick`]).
+const TIMER_STACK_TASK: u32 = 0x080E_0A74;
+
+/// Samples per RTOS tick: the port programs the core timer with period 400 000 core cycles
+/// (FUN_080e4558), 1 ms at the BF70x's 400 MHz core clock (CONFIDENCE medium: the core clock is
+/// set by the LDR init block, not visible in the ELF), i.e. 48 samples at 48 kHz.
+pub const TICK_SAMPLES: u32 = 48;
+
+/// Runs the RTOS timer callback once, as the timer service task would when the 1 ms
+/// "AutoReload" timer expires. The timer service task does not exist (it is created when the
+/// scheduler starts), so the callback runs on the `Audio_Process` task's stack below its initial
+/// frame, where nothing is live between that task's loop iterations.
+pub fn timer_tick(m: &mut Machine) -> Result<(), EmuError> {
+    let handle = m.try_read_u32(TIMER_HANDLE)?;
+    enter_task_stack(m, TIMER_STACK_TASK)?;
+    m.call(TIMER_CALLBACK, &[handle], TIMER_BUDGET)?;
+    Ok(())
+}
+
+/// Points SP below the initial frame of the task whose function is `entry` (FP = 0).
+fn enter_task_stack(m: &mut Machine, entry: u32) -> Result<(), EmuError> {
+    let stack_top = tasks(m)?
+        .into_iter()
+        .find(|t| t.entry == entry)
+        .map(|t| t.stack_top)
+        .ok_or_else(|| EmuError::Firmware {
+            pc: entry,
+            msg: format!("task {entry:#010x} not created (machine not booted?)"),
+        })?;
+    m.set_reg(Reg::SP, stack_top - TASK_FRAME);
+    m.set_reg(Reg::FP, 0);
+    Ok(())
 }

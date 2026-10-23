@@ -170,6 +170,12 @@ i.e. on the first block.
 
 ## 5. Post-boot control state (why the tests engage the effect)
 
+> **Task 7 update.** This section describes the machine right after Init_Task. `boot::boot` now
+> also runs the first RTOS timer tick and the first pot scan (`midi-input.md` §3). After that,
+> the pedal is still bypassed, but Mix follows the pots, which read 0, so it is fully dry. The
+> power-up preset (index 20) is requested and loads about 2 s later. `process_block` also runs
+> the 1 ms timer tick every third block.
+
 After `boot`, the firmware is in its power-up control state. None of the pot-scan or control tasks
 has run, and there is no SD card.
 - **Bypassed:** obj+0x10F4 = obj+0x10F5 = 0.

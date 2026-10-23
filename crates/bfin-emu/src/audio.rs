@@ -22,7 +22,6 @@
 use crate::boot;
 use crate::error::EmuError;
 use crate::machine::Machine;
-use crate::reg::Reg;
 
 /// Frames per block (one DMA buffer).
 pub const FRAMES: usize = 16;
@@ -47,10 +46,6 @@ const SAMPLE_CLOCK_WRAPPED: u32 = 0x1190_2FF8;
 /// `Audio_Process` task function and its loop top (`R0 = [P3]` before `xQueueSemaphoreTake`).
 const AUDIO_TASK: u32 = 0x080E_0A74;
 const AUDIO_TASK_LOOP: u32 = 0x080E_0A92;
-/// Prologue of the task function (LINK and loading P3/P4/P5/R7) runs in a few instructions.
-const PROLOGUE_BUDGET: u64 = 100;
-/// Initial frame pxPortInitialiseStack builds below the task's stack top (left intact).
-const TASK_FRAME: u32 = 0xC0;
 
 /// Codec words are 24-bit samples, right-justified and sign-extended in an `i32`
 /// (FS = 2^23); the interface is 1.31 (FS = 2^31).
@@ -66,7 +61,10 @@ const CODEC_SHIFT: u32 = 8;
 /// 3. one iteration of the `Audio_Process` task loop, from the task entry on its own stack: the
 ///    semaphore take (hooked by [`crate::boot`]), the one-time init on the first block, and the
 ///    callback when the audio-enable byte 0x11901940 is 1;
-/// 4. if the callback produced a block (it advanced `idx`), slot `idx - 1` holds it and is
+/// 4. the 1 ms RTOS timer tick ([`boot::timer_tick`], the control layer: preset loads, step
+///    clock) when the sample clock reaches a multiple of [`boot::TICK_SAMPLES`] (every third
+///    block);
+/// 5. if the callback produced a block (it advanced `idx`), slot `idx - 1` holds it and is
 ///    returned as `word << 8` (the SPORT sends the low 24 bits of each word); otherwise (muted or
 ///    audio disabled) the output is silence.
 pub fn process_block(
@@ -84,6 +82,9 @@ pub fn process_block(
         m.try_write_bytes(slot(idx), &words)?;
     }
     run_audio_task_iteration(m)?;
+    if m.try_read_u32(SAMPLE_CLOCK)? % boot::TICK_SAMPLES == 0 {
+        boot::timer_tick(m)?;
+    }
     let mut out = [[0; 2]; FRAMES];
     if m.try_read_bytes(RING_INDEX, 1)?[0] != (idx + 1) % SLOTS {
         return Ok(out);
@@ -110,22 +111,7 @@ fn advance_sample_clock(m: &mut Machine) -> Result<(), EmuError> {
     m.try_write_u32(SAMPLE_CLOCK, clock)
 }
 
-/// Runs the `Audio_Process` task function from its entry on its own stack (below the initial
-/// frame, so [`boot::tasks`] keeps working) through its prologue to the loop top, then one loop
-/// iteration back to the loop top.
+/// One iteration of the `Audio_Process` task loop (see [`boot::run_task_iteration`]).
 fn run_audio_task_iteration(m: &mut Machine) -> Result<(), EmuError> {
-    let stack_top = boot::tasks(m)?
-        .into_iter()
-        .find(|t| t.entry == AUDIO_TASK)
-        .map(|t| t.stack_top)
-        .ok_or_else(|| EmuError::Firmware {
-            pc: AUDIO_TASK,
-            msg: "Audio_Process task not created (machine not booted?)".into(),
-        })?;
-    m.set_reg(Reg::SP, stack_top - TASK_FRAME);
-    m.set_reg(Reg::FP, 0);
-    m.set_pc(AUDIO_TASK);
-    m.run_until(AUDIO_TASK_LOOP, PROLOGUE_BUDGET)?;
-    m.step()?; // leave the loop top so that run_until stops at the next arrival
-    m.run_until(AUDIO_TASK_LOOP, BLOCK_BUDGET)
+    boot::run_task_iteration(m, AUDIO_TASK, AUDIO_TASK_LOOP, BLOCK_BUDGET)
 }
