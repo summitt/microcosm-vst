@@ -1,6 +1,8 @@
 # Zero-overhead hardware loops. The instruction LSETUP marked as a loop bottom
 # runs, then: if LCn is non-zero it is decremented, and while it stays non-zero
-# control returns to the loop top. LC0 (the inner loop) is checked first.
+# control returns to the loop top. When both loops end on the same instruction, Loop
+# Unit 1 (the inner loop) has priority: LC0 is serviced only once LC1 does not loop back
+# (PRM: "Loop Unit 0 is allowed to loop back only after LC1 is exhausted").
 
 # Every instruction is an INSN; the root adds the loop-back where LSETUP marked
 # a loop bottom.
@@ -24,13 +26,13 @@
 }
 :^INSN is lbot0=1 & lbot1=1 & INSN {
   build INSN;
-  if (LC0 == 0) goto <outer>;
-  LC0 = LC0 - 1;
-  if (LC0 == 0) goto <outer>;
-  goto [LT0];
-<outer>
-  if (LC1 == 0) goto inst_next;
+  if (LC1 == 0) goto <outer>;
   LC1 = LC1 - 1;
-  if (LC1 == 0) goto inst_next;
+  if (LC1 == 0) goto <outer>;
   goto [LT1];
+<outer>
+  if (LC0 == 0) goto inst_next;
+  LC0 = LC0 - 1;
+  if (LC0 == 0) goto inst_next;
+  goto [LT0];
 }
