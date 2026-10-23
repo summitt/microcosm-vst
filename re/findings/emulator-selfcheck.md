@@ -172,11 +172,88 @@ values such as stack spills. "10 pages changed" counts the pages whose content d
 the snapshot. The run takes about 3 minutes: about 2 minutes of bfin-emu pre-roll and about
 40 s of Ghidra start-up and emulation.
 
-## 4. Limits
+## 4. Every effect (Plan 1 Ruling 18)
 
-- The check covers one block in one state: preset 20, engaged, pots at 0, noise input. The
-  differential does not exercise code paths the block does not reach, such as other presets,
-  the looper, the boot path or the control tick. The harness is reusable for any of them: take a
-  snapshot at any call entry and pass the stop address as the script's third argument.
+`callback_matches_ghidra_for_each_effect` (`#[ignore]`, same file) repeats the check for
+variant A of each of the 11 effects, MIDI programs 0, 4, …, 40. Each case:
+
+1. Boots and engages (CC 102 = 127). Before the pre-roll it sends `pc:<n>`, then CC 6, 7 and 11
+   (Activity, Shape, Repeats) = 64 and CC 9 (Mix) = 64.
+2. Runs the silent pre-roll until the preset load completes, and asserts that preset `n` is
+   loaded.
+3. Runs 32 + 1 024 = 1 056 noise blocks, so the step patterns are running.
+4. Stops at the callback entry of block 1 056 and compares one callback as in §1.
+
+All cases share one temporary language build. Every case runs and prints its row before the
+test fails on any mismatch.
+
+**Result: all 11 identical.** In every case the registers, every written page, the instruction
+count and the HLE call counts agree. No bfin-emu fix and no regression test were needed.
+
+| Program | Effect | Instructions | Pages changed | HLE calls | Result |
+|---|---|---|---|---|---|
+| 0 | ARP A | 27 729 | 11 | f_eq 1, f_to_fr32 33, fir_fr32 2, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 8, vecvadd_fr32 2, vecvmlt_fr32 6 | identical |
+| 4 | INTERRUPT A | 34 330 | 24 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 3, mean_fr32 1, memcpy 3, sin_fr32 64, vecsmlt_fr32 14, vecvadd_fr32 2, vecvmlt_fr32 16 | identical |
+| 8 | BLOCKS A | 28 838 | 14 | f_eq 1, f_to_fr32 33, fir_fr32 2, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 8, vecvadd_fr32 2, vecvmlt_fr32 6 | identical |
+| 12 | GLIDE A | 39 735 | 24 | accum_div 3, f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 3, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 14, vecvadd_fr32 2, vecvmlt_fr32 18 | identical |
+| 16 | SEQ A | 27 482 | 9 | f_eq 1, f_to_fr32 33, fir_fr32 2, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 8, vecvadd_fr32 2, vecvmlt_fr32 6 | identical |
+| 20 | MOSAIC A | 31 930 | 10 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 1, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 10, vecvadd_fr32 2, vecvmlt_fr32 10 | identical |
+| 24 | HAZE A | 32 779 | 10 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 1, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 10, vecvadd_fr32 2, vecvmlt_fr32 10 | identical |
+| 28 | TUNNEL A | 49 562 | 26 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 7, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 22, vecvadd_fr32 2, vecvmlt_fr32 34 | identical |
+| 32 | STRUM A | 47 027 | 26 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 7, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 22, vecvadd_fr32 2, vecvmlt_fr32 34 | identical |
+| 36 | PATTERN A | 40 126 | 23 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 8, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 24, vecvadd_fr32 2, vecvmlt_fr32 22 | identical |
+| 40 | WARP A | 41 406 | 25 | f_eq 1, f_to_fr32 33, fir_fr32 2, fr32_to_f 8, mean_fr32 1, memcpy 3, sin_fr32 32, vecsmlt_fr32 24, vecvadd_fr32 2, vecvmlt_fr32 22 | identical |
+
+The HLE counts come from Ghidra's `stats.json`. A separate bfin-emu-side count gave the same
+figures for every program. The effect names follow `presets.md`.
+
+Program 20 here (31 930 instructions) differs from the §3 run (31 572) because the knobs are at
+mid travel and the patterns have run for 1 024 more blocks.
+
+### accum_div ported to the Java side
+
+GLIDE A is the only case that reaches a ROM routine the MOSAIC A block does not:
+`accum_div` (0x04020E98, 3 calls). The first run therefore stopped in Ghidra with
+`unported ROM routine 0x04020e98 (called from 0x080b9f7c)`, which is the voice-render parameter
+ramp. This was a harness gap, not a divergence. `RunBlockPcodeEmu.java` now ports it with the
+same arithmetic as `rom/fract.rs` `accum_div`:
+
+- both operands are 40-bit;
+- the result is `(a << 31) / b` in `BigInteger`, truncated toward zero like Rust's `i128` `/`;
+- the result is clamped to the 40-bit range;
+- `b = 0` gives MIN when `a < 0` and MAX otherwise.
+
+The contract itself is unchanged and keeps its rom-routines.md confidence, medium.
+
+Control run on the GLIDE A snapshot: adding 1 LSB to the Java `accum_div` result gives 39 155
+instructions instead of 39 735. It also gives 59 differing bytes in 0x08002000.. and two
+differing registers. So the port is exercised, and a port error shows up.
+
+The test now asserts that the script produced its `stats.json`. analyzeHeadless exits 0 when the
+script throws, so without the check a script error showed up only as a missing `memory.json`.
+The assertion prints the script's ERROR lines.
+
+### Run record
+
+```
+cargo test -p bfin-emu --release --test differential -- --ignored callback_matches_ghidra_for_each_effect
+```
+
+Output (2026-10-23): the table above, then
+
+```
+test callback_matches_ghidra_for_each_effect ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 503.16s
+```
+
+That is about 45 s per case in release: pre-roll, 1 056 blocks and Ghidra start-up.
+
+## 5. Limits
+
+- §1 covers one block in one state: preset 20, engaged, pots at 0, noise input. §4 adds one
+  block per effect (variant A, knobs at 64). Neither exercises code paths those blocks do not
+  reach, such as variants B–D, other knob positions, the looper, the boot path or the control
+  tick. The harness is reusable for any of them: take a snapshot at any call entry and pass the
+  stop address as the script's third argument.
 - Both sides share every HLE contract. A wrong contract, such as the CONFIDENCE-low choices in
   rom-routines.md, is invisible here by construction.

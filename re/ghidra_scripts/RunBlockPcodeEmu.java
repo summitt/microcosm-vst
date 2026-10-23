@@ -297,7 +297,7 @@ public class RunBlockPcodeEmu extends GhidraScript {
 		setReg("CC", v ? 1 : 0);
 	}
 
-	// ---- HLE ports (crates/bfin-emu/src/rom/; only the routines one audio block reaches) ----
+	// ---- HLE ports (crates/bfin-emu/src/rom/; only the routines the audio callback reaches) ----
 
 	void installHle() {
 		hook(0x04021788L, "f_eq", RunBlockPcodeEmu::fEq);
@@ -310,6 +310,7 @@ public class RunBlockPcodeEmu extends GhidraScript {
 		hook(0x0401EC90L, "vecvadd_fr32", e -> e.vecOp(false, RunBlockPcodeEmu::satAdd));
 		hook(0x0401730CL, "fir_fr32", RunBlockPcodeEmu::firFr32);
 		hook(0x0401ACFCL, "mean_fr32", RunBlockPcodeEmu::meanFr32);
+		hook(0x04020E98L, "accum_div", RunBlockPcodeEmu::accumDiv);
 	}
 
 	void hook(long addr, String name, Hle h) {
@@ -466,5 +467,31 @@ public class RunBlockPcodeEmu extends GhidraScript {
 			sum += v;
 		}
 		e.setR0((int) (sum / n));
+	}
+
+	/** fract.rs acc40: 40-bit accum from a low word and a sign-extended high byte. */
+	static BigInteger acc40(int lo, int hi) {
+		return BigInteger.valueOf(((long) (byte) hi << 32) | (lo & 0xFFFFFFFFL));
+	}
+
+	static final BigInteger ACC_MAX = BigInteger.ONE.shiftLeft(39).subtract(BigInteger.ONE);
+	static final BigInteger ACC_MIN = BigInteger.ONE.shiftLeft(39).negate();
+
+	/**
+	 * fract.rs accum_div: 9.31 accum (R0:R1) / (R2:R3) -> R0:R1 as (a << 31) / b, truncated toward
+	 * zero (BigInteger.divide, like Rust's i128 `/`), clamped to the 40-bit range; b = 0 gives MIN for
+	 * a < 0, else MAX.
+	 */
+	static void accumDiv(RunBlockPcodeEmu e) {
+		BigInteger a = acc40(e.r(0), e.r(1)), b = acc40(e.r(2), e.r(3));
+		BigInteger q;
+		if (b.signum() == 0) {
+			q = a.signum() < 0 ? ACC_MIN : ACC_MAX;
+		} else {
+			q = a.shiftLeft(31).divide(b).max(ACC_MIN).min(ACC_MAX);
+		}
+		long v = q.longValueExact();
+		e.setR0((int) v);
+		e.setReg("R1", (v >> 32) & 0xFFFFFFFFL);
 	}
 }
