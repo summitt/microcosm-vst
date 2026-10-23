@@ -249,12 +249,15 @@ Mode 2's depth word is not written by the constructor (zero memory). `Gains`'s
 
 - `reverb_matches_firmware_across_modes_and_space`: Space CC 12 ∈ {64, 127} × reverb mode CC 20 ∈
   {0, 40, 80, 127} (modes 0, 1, 2, 3) through MIDI. For each: 2 blocks right after the CCs (fade
-  out), 3 right after the mode change and resize (cross-fading, asserted early in the fade), 3 once
-  the fade-in has completed; then 2 blocks with full-scale words. Noise is written into the
-  effect buffer at each call. 66 captured calls of FUN_11A02C94 (each 16 samples of 3 diffusers,
+  out), 3 right after the mode change and resize (cross-fading, asserted early in the fade), for
+  each of the 6 resizing changes 4 blocks spanning the end of the cross-fade (every long all-pass
+  switches to its new delays inside a checked call: 24 switches asserted), 3 once the fade-in has
+  completed; then 2 blocks with full-scale words. Noise is written into the
+  effect buffer at each call. 90 captured calls of FUN_11A02C94 (each 16 samples of 3 diffusers,
   4 long all-passes, 2 filters, the pitch modulation): output, every decoded field, all 1.3 MB of
   delay memory and every other byte of the audio object compared before/after, bit-exact. Coverage
-  asserted: all 66 with non-zero output, 18 cross-fading, 38 with the modulation running.
+  asserted: all 90 with non-zero output, 36 cross-fading, 54 with the modulation running, 24
+  cross-fade ends (each switching both channels to the new delays, checked against the firmware).
 - `mode_table_matches_firmware`: `MODES` against the table at 0x8C000054.
 - `set_mode_matches_firmware`: FUN_11A02B68 for 0, 1, 2, 3 and fractional floats.
 - `resize_matches_firmware`: FUN_11A0253C for sizes `x · 32767` over the 128 CC values plus 0.25,
@@ -270,7 +273,8 @@ Mode 2's depth word is not written by the constructor (zero memory). `Gains`'s
 Non-vacuity (mutations, each made the named test fail): right channel's new tap from the right
 ring; diffuser written before the index increment; output not doubled; `allpass_back` from the
 first instance; feedback not per sample; resize field from the left channel; fade-in output
-ungated; fade-out tone accepting −0; modulation rule treating negatives as positive; constructor
+ungated; fade-out tone accepting −0; both channels switched to the left new delay
+(`[next[0], next[0]]`) at the cross-fade end; the switch one sample late; modulation rule treating negatives as positive; constructor
 low-pass 0.97 instead of 1.0.
 
 ## 7. Open points

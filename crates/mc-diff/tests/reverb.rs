@@ -198,6 +198,9 @@ struct Coverage {
     xfading: usize,
     /// Calls with the reverb's modulation on.
     modulated: usize,
+    /// Long all-passes whose cross-fade ended inside a checked call (the switch to the new
+    /// delays).
+    fade_ends: usize,
 }
 
 fn check(
@@ -300,6 +303,13 @@ fn check(
             "{what}: input unchanged"
         );
         let fw = decode_reverb(oa, la, region(&r.after, BACK_GLOBAL, 8));
+        let pre = decode_reverb(ob, lb, region(&r.before, BACK_GLOBAL, 8));
+        for (b, a) in pre.allpasses.iter().zip(&fw.allpasses) {
+            if b.xfade < XFADE_DONE && XFADE_DONE <= a.xfade {
+                assert_eq!(a.delay, b.next_delay, "{what}: switched to the new delays");
+                cov.fade_ends += 1;
+            }
+        }
         assert_reverb_eq(&what, i, &fw, &rv);
         for (k, (&modelled, (a, b))) in obj_mask.iter().zip(oa.iter().zip(ob)).enumerate() {
             assert!(
@@ -385,6 +395,25 @@ fn reverb_matches_firmware_across_modes_and_space() {
                 false,
                 &mut cov,
             );
+            if resized {
+                // The blocks spanning the end of the cross-fade (the switch to the new delays).
+                run_until(
+                    &mut m,
+                    &format!("{what}: cross-fade end"),
+                    300,
+                    &mut seed,
+                    |m| first_xfade(m) >= XFADE_DONE - 3 * 16 * XFADE_STEP,
+                );
+                check(
+                    &mut m,
+                    &format!("{what}, cross-fade ending"),
+                    4,
+                    &mut seed,
+                    false,
+                    &mut cov,
+                );
+                assert!(first_xfade(&m) >= XFADE_DONE, "{what}: cross-fade over");
+            }
             run_until(&mut m, &format!("{what}: fade-in"), 3000, &mut seed, |m| {
                 m.read_u8(AUDIO_OBJ + 0x230) == 1 && m.read_u32(SEQUENCE_STATE) == 1
             });
@@ -405,10 +434,13 @@ fn reverb_matches_firmware_across_modes_and_space() {
         live,
         xfading,
         modulated,
+        fade_ends,
     } = cov;
+    // Six of the eight mode changes resize (modes 2 and 3 share a size); four all-passes each.
     assert!(
-        calls >= 64 && live >= 60 && xfading >= 12 && modulated >= 20,
-        "{calls} calls: {live} with output, {xfading} cross-fading, {modulated} modulated"
+        calls >= 64 && live >= 60 && xfading >= 30 && modulated >= 20 && fade_ends == 24,
+        "{calls} calls: {live} with output, {xfading} cross-fading, {modulated} modulated, \
+         {fade_ends} cross-fade ends"
     );
 }
 
