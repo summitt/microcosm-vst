@@ -7,7 +7,8 @@ pub enum EmuError {
     #[error("budget exhausted after {executed} instructions at {pc:#010x}")]
     Budget { pc: u32, executed: u64 },
     /// Control entered the boot ROM at `target` and no HLE handler is registered.
-    /// `pc` is the call site (last executed instruction).
+    /// `pc` is RETS at entry: the return address of the CALL (the instruction after it), or
+    /// `0xFFFF_FFF0` (the return sentinel) when the host called the ROM address directly.
     #[error("unimplemented ROM function {target:#010x} (called from {pc:#010x})")]
     UnimplementedRom { pc: u32, target: u32 },
     #[error("read of unmapped memory {addr:#010x} at {pc:#010x}")]

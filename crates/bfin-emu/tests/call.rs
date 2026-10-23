@@ -95,3 +95,58 @@ fn insn_count_advances() {
     m.call(0x11a0177a, &[0x0800_4000, 1], 1000).unwrap();
     assert!(m.insn_count() > before);
 }
+
+#[test]
+fn rom_call_from_firmware_reports_return_address() {
+    // FUN_080ba538: R2=0x94; R1=0; CALL.A memset (0x04022ea8) at 0x080ba548; next insn 0x080ba550.
+    let mut m = load();
+    let e = m.call(0x080ba538, &[0x0800_4000], 100).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            EmuError::UnimplementedRom {
+                pc: 0x080ba550,
+                target: 0x04022ea8
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn direct_rom_call_reports_sentinel_pc() {
+    let mut m = load();
+    let e = m
+        .call(0x04022ea8, &[0x0800_4000, 0, 0x40], 100)
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            EmuError::UnimplementedRom {
+                pc: 0xFFFF_FFF0,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn try_access_reports_unmapped() {
+    let mut m = load();
+    assert!(matches!(
+        m.try_read_bytes(0x3000_0000, 4),
+        Err(EmuError::UnmappedRead {
+            addr: 0x3000_0000,
+            ..
+        })
+    ));
+    assert!(matches!(
+        m.try_write_u32(0x3000_0010, 1),
+        Err(EmuError::UnmappedWrite {
+            addr: 0x3000_0010,
+            ..
+        })
+    ));
+    assert_eq!(m.try_read_u32(0x0800_4000).unwrap(), 0);
+}

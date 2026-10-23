@@ -33,37 +33,57 @@ impl Machine {
         self.vm.borrow().cpu.icount
     }
 
-    /// Reads one byte. Panics on unmapped memory (host-side misuse).
+    /// Reads one byte. Panics on unmapped memory (host-side misuse); HLE
+    /// handlers should use the `try_*` variants.
     pub fn read_u8(&self, a: u32) -> u8 {
         self.read_bytes(a, 1)[0]
     }
 
     pub fn read_u32(&self, a: u32) -> u32 {
-        u32::from_le_bytes(self.read_bytes(a, 4).try_into().unwrap())
+        self.try_read_u32(a).unwrap_or_else(|e| panic!("{e}"))
     }
 
     pub fn write_u32(&mut self, a: u32, v: u32) {
-        self.write_bytes(a, &v.to_le_bytes());
+        self.try_write_u32(a, v).unwrap_or_else(|e| panic!("{e}"));
     }
 
     pub fn read_bytes(&self, a: u32, n: usize) -> Vec<u8> {
-        let mut buf = vec![0u8; n];
-        self.vm
-            .borrow_mut()
-            .cpu
-            .mem
-            .read_bytes(a.into(), &mut buf, perm::NONE)
-            .unwrap_or_else(|e| panic!("read of {n} bytes at {a:#010x} failed: {e:?}"));
-        buf
+        self.try_read_bytes(a, n).unwrap_or_else(|e| panic!("{e}"))
     }
 
     pub fn write_bytes(&mut self, a: u32, b: &[u8]) {
-        self.vm
-            .get_mut()
-            .cpu
+        self.try_write_bytes(a, b).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Reads guest memory; unmapped memory yields `UnmappedRead` (pc = current PC).
+    pub fn try_read_bytes(&self, a: u32, n: usize) -> Result<Vec<u8>, EmuError> {
+        let mut buf = vec![0u8; n];
+        let mut vm = self.vm.borrow_mut();
+        let pc = vm.cpu.read_pc() as u32;
+        vm.cpu
             .mem
+            .read_bytes(a.into(), &mut buf, perm::NONE)
+            .map_err(|_| EmuError::UnmappedRead { pc, addr: a })?;
+        Ok(buf)
+    }
+
+    /// Writes guest memory; unmapped memory yields `UnmappedWrite` (pc = current PC).
+    pub fn try_write_bytes(&mut self, a: u32, b: &[u8]) -> Result<(), EmuError> {
+        let cpu = &mut self.vm.get_mut().cpu;
+        let pc = cpu.read_pc() as u32;
+        cpu.mem
             .write_bytes(a.into(), b, perm::NONE)
-            .unwrap_or_else(|e| panic!("write of {} bytes at {a:#010x} failed: {e:?}", b.len()));
+            .map_err(|_| EmuError::UnmappedWrite { pc, addr: a })
+    }
+
+    pub fn try_read_u32(&self, a: u32) -> Result<u32, EmuError> {
+        Ok(u32::from_le_bytes(
+            self.try_read_bytes(a, 4)?.try_into().unwrap(),
+        ))
+    }
+
+    pub fn try_write_u32(&mut self, a: u32, v: u32) -> Result<(), EmuError> {
+        self.try_write_bytes(a, &v.to_le_bytes())
     }
 
     /// Calls `func` with the Blackfin ABI and runs until it returns to the
@@ -91,7 +111,6 @@ impl Machine {
 
     fn run_until_return(&mut self, budget: u64) -> Result<(), EmuError> {
         let start = self.insn_count();
-        let mut last_pc = RETURN_SENTINEL;
         loop {
             let pc = self.pc();
             if pc == RETURN_SENTINEL {
@@ -99,7 +118,7 @@ impl Machine {
             }
             if ROM.contains(&pc) {
                 let f = *self.rom.get(&pc).ok_or(EmuError::UnimplementedRom {
-                    pc: last_pc,
+                    pc: self.reg(Reg::RETS),
                     target: pc,
                 })?;
                 f(self)?;
@@ -111,7 +130,6 @@ impl Machine {
             if executed >= budget {
                 return Err(EmuError::Budget { pc, executed });
             }
-            last_pc = pc;
             self.step_raw()?;
         }
     }
