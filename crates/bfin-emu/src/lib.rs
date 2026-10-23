@@ -14,9 +14,11 @@ pub mod midi;
 pub mod mmr;
 mod reg;
 pub mod rom;
+mod snapshot;
 
 pub use call::RomFn;
 pub use error::EmuError;
 pub use machine::Machine;
 pub use mmr::{DefaultMmr, MmrHandler};
 pub use reg::Reg;
+pub use snapshot::{RegisterValue, Snapshot};

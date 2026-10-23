@@ -26,7 +26,8 @@ use crate::machine::Machine;
 /// Frames per block (one DMA buffer).
 pub const FRAMES: usize = 16;
 
-/// Instruction budget for one task iteration (a block costs ~26 000 instructions, audio-io.md).
+/// Instruction budget for one task iteration (a block costs ~26 000 instructions, audio-io.md);
+/// [`begin_block`] and [`finish_block`] each get this budget.
 pub const BLOCK_BUDGET: u64 = 2_000_000;
 
 /// Sample ring shared by the DMA interrupts and the callback: 16 slots of 16 L/R `i32` frames.
@@ -71,6 +72,37 @@ pub fn process_block(
     m: &mut Machine,
     input: &[[i32; 2]; FRAMES],
 ) -> Result<[[i32; 2]; FRAMES], EmuError> {
+    let block = begin_block(m, input)?;
+    finish_block(m, block)
+}
+
+/// Audio callback the `Audio_Process` task calls once per block (it calls FUN_11a02f48 on the
+/// audio object 0x08004780).
+pub const CALLBACK: u32 = 0x11A0_3D20;
+
+/// A block started by [`begin_block`] and not yet finished.
+#[derive(Debug)]
+#[must_use = "a started block must be finished with finish_block"]
+pub struct Block {
+    /// Ring slot the input went to (`idx` before the callback).
+    idx: u8,
+    /// Whether the task stopped at the [`CALLBACK`] entry (otherwise it is back at its loop top
+    /// without calling it: audio disabled).
+    at_callback: bool,
+}
+
+impl Block {
+    /// Whether execution is stopped at the entry of [`CALLBACK`] (PC = `CALLBACK`, RETS = its
+    /// return address in the task). The machine may be inspected or snapshotted there, and the
+    /// callback may be run to its return before [`finish_block`] continues the task.
+    pub fn at_callback(&self) -> bool {
+        self.at_callback
+    }
+}
+
+/// The first half of [`process_block`]: steps 1 and 2, then step 3 up to the entry of the
+/// callback (or the end of the task iteration if the task does not call it).
+pub fn begin_block(m: &mut Machine, input: &[[i32; 2]; FRAMES]) -> Result<Block, EmuError> {
     advance_sample_clock(m)?;
     let idx = m.try_read_bytes(RING_INDEX, 1)?[0] % SLOTS;
     if m.try_read_bytes(RING_COPY_OFF, 1)?[0] == 0 {
@@ -81,7 +113,21 @@ pub fn process_block(
             .collect();
         m.try_write_bytes(slot(idx), &words)?;
     }
-    run_audio_task_iteration(m)?;
+    boot::start_task_iteration(m, AUDIO_TASK, AUDIO_TASK_LOOP)?;
+    let stop = m.run_until_any(&[CALLBACK, AUDIO_TASK_LOOP], BLOCK_BUDGET)?;
+    Ok(Block {
+        idx,
+        at_callback: stop == CALLBACK,
+    })
+}
+
+/// The second half of [`process_block`]: the rest of step 3 (from wherever the callback has got
+/// to, e.g. its entry or its return address), then steps 4 and 5.
+pub fn finish_block(m: &mut Machine, block: Block) -> Result<[[i32; 2]; FRAMES], EmuError> {
+    if block.at_callback {
+        m.run_until(AUDIO_TASK_LOOP, BLOCK_BUDGET)?;
+    }
+    let idx = block.idx;
     if m.try_read_u32(SAMPLE_CLOCK)? % boot::TICK_SAMPLES == 0 {
         boot::timer_tick(m)?;
     }
@@ -109,9 +155,4 @@ fn advance_sample_clock(m: &mut Machine) -> Result<(), EmuError> {
         clock = 0;
     }
     m.try_write_u32(SAMPLE_CLOCK, clock)
-}
-
-/// One iteration of the `Audio_Process` task loop (see [`boot::run_task_iteration`]).
-fn run_audio_task_iteration(m: &mut Machine) -> Result<(), EmuError> {
-    boot::run_task_iteration(m, AUDIO_TASK, AUDIO_TASK_LOOP, BLOCK_BUDGET)
 }

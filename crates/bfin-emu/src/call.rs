@@ -134,11 +134,16 @@ impl Machine {
     /// Runs from the current PC until it equals `stop`, with the same hook/ROM trapping as
     /// [`Machine::call`]. At most `budget` instructions are executed.
     pub fn run_until(&mut self, stop: u32, budget: u64) -> Result<(), EmuError> {
+        self.run_until_any(&[stop], budget).map(|_| ())
+    }
+
+    /// [`Machine::run_until`] with several stop addresses; returns the one reached.
+    pub fn run_until_any(&mut self, stops: &[u32], budget: u64) -> Result<u32, EmuError> {
         let start = self.insn_count();
         loop {
             let pc = self.pc();
-            if pc == stop {
-                return Ok(());
+            if stops.contains(&pc) {
+                return Ok(pc);
             }
             let hook = self.rom.get(&pc).copied();
             if hook.is_some() || ROM.contains(&pc) {

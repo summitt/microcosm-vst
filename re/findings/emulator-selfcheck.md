@@ -1,0 +1,174 @@
+# Emulator self-check: bfin-emu against Ghidra's p-code emulator
+
+Task 8 checks that bfin-emu executes the firmware the way Ghidra's own p-code emulator
+(`ghidra.pcode.emu.PcodeEmulator`, Ghidra 12.1.4) does. Both run the same audio block from the
+same snapshot. Their outputs are then compared byte for byte.
+
+**Result: no difference.** One audio callback is 31 572 instructions and 93 HLE ROM calls. Every
+register and every byte of every written memory page comes out identical in the two
+emulators. Both run the same number of instructions and the same HLE calls. There was no
+mismatch, so no bfin-emu fix and no regression test were needed.
+
+What this proves: icicle and Ghidra execute the **same SLEIGH spec** the same way. It does not
+prove that the spec matches the silicon. Spec correctness rests on the PRM-cited decode and
+semantics tests in `crates/bfin-emu/tests/` (Ruling 16).
+
+## 1. What runs
+
+`crates/bfin-emu/tests/differential.rs`, `callback_matches_ghidra_pcode_emulator` (`#[ignore]`).
+
+1. Setup. Boot, then engage (CC 102 = 127, as mc-ref does). Send MIDI `pc:20`. Run the silent
+   pre-roll until the preset load completes (5 910 blocks; preset 20, MOSAIC A, is loaded). Then
+   run 32 warm-up blocks of deterministic white noise at about -6 dBFS.
+2. Start the next noise block with `audio::begin_block`. It writes the input into the ring and
+   runs the `Audio_Process` task up to the entry of the audio callback 0x11A03D20 (PC =
+   0x11A03D20, RETS = 0x080E0AB6). Save a snapshot there (`Machine::save_snapshot`).
+3. bfin-emu runs from the snapshot point to RETS. The resulting state is saved as a second
+   snapshot.
+4. Ghidra runs `re/ghidra_scripts/RunBlockPcodeEmu.java` headless. The script loads the first
+   snapshot into a `PcodeEmulator`, runs to RETS and writes its own snapshot.
+5. The two result snapshots are compared. PC and every register are compared by name. Memory is
+   compared on every page dumped by either side, where a page one side did not dump reads as
+   zero there.
+
+Snapshot format (`crates/bfin-emu/src/snapshot.rs`):
+- `registers.json` holds every register in the spec's register space, as `name`, spec
+  `offset`, `size` and hex `value`, excluding the decode context `contextreg`.
+- `memory.json` plus `mem_XXXXXXXX.bin` hold the raw bytes of every *written* page, meaning
+  every page icicle has backed with physical memory. That is the loaded ELF image, the
+  firmware's writes and the L1 stacks: 3.3 MiB in 18 regions, not the sparse multi-GiB DDR
+  space.
+- Pages that the ELF maps only in part, at segment edges, are dumped byte-exact without their
+  unmapped bytes. `Machine::load_snapshot(elf, dir)` maps whatever the ELF does not declare and
+  restores everything. `snapshot_round_trip_reproduces_a_block` checks that a loaded snapshot
+  runs the callback to the same state as the original machine.
+
+## 2. Same semantics on both sides
+
+### SLEIGH spec
+
+Ghidra executes the emulator's own spec (`crates/bfin-emu/sleigh`), not the installed Blackfin
+extension (Ruling 16). The installed extension lacks the emulator's fixes: loops returning
+through LT0/LT1, LC1-first priority, CALL at a loop bottom, Blackfin+ 32x32 multiply and the
+Task 4 decode fixes. It also models the switch helper inside SLEIGH.
+
+The test builds a temporary language:
+
+- It copies `sleigh/` and renames the language id to `BlackfinEmu:LE:32:default`.
+- It compiles the copy with Ghidra's `support/sleigh`.
+- It installs the result as an extension under a private Ghidra user-settings root. The root
+  lives in `XDG_CONFIG_HOME`, under `target/tmp/differential/settings`, which Ghidra 12 honours
+  on macOS too.
+
+The headless run sees only this language. The installed extension and `re/ghidra_project` are
+not touched.
+
+Ghidra's SLEIGH compiler rejects two constructs that icicle's compiler needs. The copy is
+therefore rewritten mechanically. Each rewrite is semantically neutral, and the test asserts
+that each one still applies:
+
+| Construct in `sleigh/` | Ghidra form | Why it is the same |
+|---|---|---|
+| `(xdr3 >> 16):2` (16 sites in `bfin_dspalu.sinc`) | `xdr3(2)` | Both are bytes 2..3 of a 4-byte value. icicle cannot parse `x(2)`; Ghidra cannot parse `(expr):2`. |
+| MAC0/MUL0 constructors `is (op; …) & ACCR0 & … & D0` (4 in `bfin_dsp.sinc`) | `is (ACCR0 & …; …) & D0` | Same fields, same constraints, only grouped differently. icicle's matcher misreads fields after `;` in a group that starts with a subtable (Task 4). Ghidra rejects the icicle order as "mismatched pattern sizes". |
+
+### Hardware loops: decode context
+
+The spec marks a loop bottom with the context bits `lbot0`/`lbot1`, which LSETUP sets through
+`globalset(LENDA, …)`.
+
+- **icicle** records each `globalset` per address in its decoder (`future_context_mods`). The
+  mark is applied whenever that address is decoded afterwards, and it is never removed.
+- **Ghidra's emulator** decodes with `Disassembler.pseudoDisassembleBlock`. Context set by
+  `globalset` survives only inside the one pseudo-disassembled block. After any branch, a loop
+  bottom decodes without its mark, so the loop does not loop.
+
+`RunBlockPcodeEmu` therefore sets the decode context of every instruction from the loop
+registers, as the hardware defines a loop bottom: `lbot0 = (PC == LB0)`, `lbot1 = (PC == LB1)`,
+`par = 0`.
+
+This rule is not a copy of icicle's mechanism. It is the hardware rule, and it differs from
+icicle's when a stale icicle mark is left at an address that is no longer LB0/LB1 while LC0/LC1
+is non-zero. No such case occurs in this block: the two emulators agree. Control run: without
+the per-instruction context, Ghidra runs only 22 155 instructions instead of 31 572, because
+loops end after one pass.
+
+### HLE ROM routines
+
+The callback reaches 10 ROM routines. Counts are per block, identical on both sides:
+
+| Routine | Calls |
+|---|---|
+| f_eq | 1 |
+| fr32_to_f | 1 |
+| f_to_fr32 | 33 |
+| memcpy | 3 |
+| sin_fr32 | 32 |
+| vecvmlt_fr32 | 8 |
+| vecsmlt_fr32 | 10 |
+| vecvadd_fr32 | 2 |
+| fir_fr32 | 2 |
+| mean_fr32 | 1 |
+
+They are ported to Java in `RunBlockPcodeEmu.java` with the same arithmetic as
+`crates/bfin-emu/src/rom/`:
+
+- binary32 ops for the soft-float routines;
+- binary64 truncation with saturation for `f_to_fr32` (Java's `(int)` cast saturates and maps
+  NaN to 0, exactly like Rust's `as`);
+- ties-to-even fract rounding for `mul_fr32` and the FIR accumulator, with an exact
+  (`BigInteger`) sum of 35 products;
+- truncating division for the mean;
+- `f64::round` (ties away from zero, not Java's `Math.round`) for `sin_fr32`.
+
+The control flow matches `Machine::run_until`. A hooked address runs the handler and then
+returns to RETS, unless the handler moved PC. Any other boot-ROM address is an error.
+
+The Java side has one known source of possible noise: `sin_fr32` uses Java's
+`StrictMath.sin` (fdlibm), while Rust uses the platform libm. They can differ by one ulp,
+which changes the fract32 result only if `sin * 2^31` lies within about 2^-22 of a .5 boundary.
+That did not happen in this block. If it ever does, it shows up as a 1-LSB difference at a
+`sin_fr32` result.
+
+The routines are ported, not shared, so a port error would show up as a difference.
+Control run: changing only the rounding of the Java `mul_fr32` port (truncate instead of
+ties-to-even) gives 55 differing bytes in the audio object (0x080055D0 onwards).
+
+### Not part of the comparison
+
+- **MMRs.** The callback makes no MMR access: its MMR handler logs nothing during the block.
+  Ghidra reads unmapped memory as zero where bfin-emu would fault, but bfin-emu did not fault.
+- **icicle-only registers** (`NEXT_PC`) and the decode context are not machine state.
+
+## 3. Run record
+
+Command, with the Ghidra install at the default path
+`/Volumes/extended/Code/ghidra_12.1.4_PUBLIC`; override it with `GHIDRA_INSTALL_DIR` and
+`JAVA_HOME`:
+
+```
+cargo test -p bfin-emu --test differential -- --ignored --nocapture
+```
+
+Output (2026-10-23):
+
+```
+bfin-emu: 31572 instructions
+INFO  RunBlockPcodeEmu.java> RunBlockPcodeEmu: 31572 instructions, stopped at 0x080e0ab6; HLE calls {f_eq=1, f_to_fr32=33, fir_fr32=2, fr32_to_f=1, mean_fr32=1, memcpy=3, sin_fr32=32, vecsmlt_fr32=10, vecvadd_fr32=2, vecvmlt_fr32=8}; 30 pages written (GhidraScript)
+pages changed by the block (bfin-emu): 10
+test callback_matches_ghidra_pcode_emulator ... ok
+```
+
+"30 pages written" counts the pages that Ghidra stored to, including stores of unchanged
+values such as stack spills. "10 pages changed" counts the pages whose content differs from
+the snapshot. The run takes about 3 minutes: about 2 minutes of bfin-emu pre-roll and about
+40 s of Ghidra start-up and emulation.
+
+## 4. Limits
+
+- The check covers one block in one state: preset 20, engaged, pots at 0, noise input. The
+  differential does not exercise code paths the block does not reach, such as other presets,
+  the looper, the boot path or the control tick. The harness is reusable for any of them: take a
+  snapshot at any call entry and pass the stop address as the script's third argument.
+- Both sides share every HLE contract. A wrong contract, such as the CONFIDENCE-low choices in
+  rom-routines.md, is invisible here by construction.

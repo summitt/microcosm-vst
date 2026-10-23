@@ -340,11 +340,22 @@ pub(crate) fn run_task_iteration(
     loop_top: u32,
     budget: u64,
 ) -> Result<(), EmuError> {
+    start_task_iteration(m, entry, loop_top)?;
+    m.run_until(loop_top, budget)
+}
+
+/// The first part of [`run_task_iteration`]: enters the task on its own stack and runs the
+/// prologue to `loop_top`, then one instruction past it (so that a later `run_until(loop_top)`
+/// stops at the next arrival).
+pub(crate) fn start_task_iteration(
+    m: &mut Machine,
+    entry: u32,
+    loop_top: u32,
+) -> Result<(), EmuError> {
     enter_task_stack(m, entry)?;
     m.set_pc(entry);
     m.run_until(loop_top, PROLOGUE_BUDGET)?;
-    m.step()?; // leave the loop top so that run_until stops at the next arrival
-    m.run_until(loop_top, budget)
+    m.step()
 }
 
 /// The FreeRTOS software timer "AutoReload" (handle at 0x080120B4) that `main` creates with a
