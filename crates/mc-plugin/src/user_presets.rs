@@ -4,13 +4,16 @@
 //! allocates, so the audio thread can call it (the only allocation-capable entry points are
 //! the JSON helpers, which run on the host's state thread).
 //!
-//! Intended use from the audio callback (Task 6):
-//! 1. On a preset-param change to a USER slot: `presets.saved_controls(id)`; if `Some(saved)`,
-//!    `resolver.load(&saved, &knobs)` and remember `saved.preset` as the active factory effect.
-//!    If `None` (empty slot) keep the previous factory effect. On a factory preset: `resolver.clear()`.
-//! 2. Every block: `let c = resolver.resolve(&knobs)`; `c.preset` is always a factory id (< 44).
-//! 3. On `PresetOps.copy`: `clipboard.copy(active_factory_effect, &resolved_controls)`.
-//!    On `PresetOps.save`: `clipboard.save(selected_preset, &mut presets)`.
+//! The audio callback drives everything through one [`PresetSession`] per plugin instance:
+//! `session.step(&knobs, ops, &user_presets)` once per buffer.
+//! - Selecting a USER slot loads it (`try_lock`; retried next buffer if busy): its 15 knob /
+//!   shift fields go into the [`ControlResolver`] and its factory effect becomes the active
+//!   effect. An empty USER slot keeps the previous effect; a factory preset clears the
+//!   resolver and becomes the effect.
+//! - The returned controls are the knobs with the resolver applied (ruling R13: knob/shift
+//!   fields only) and `preset` set to the active factory effect (always < 44).
+//! - `ops.copy` snapshots `{active effect, resolved controls}` into the clipboard; `ops.save`
+//!   writes it into the selected USER slot (retried until the lock is free) and loads it.
 
 use mc_dsp::{ControlState, PresetId, FACTORY_COUNT, USER_SLOTS};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -170,14 +173,16 @@ impl PresetClipboard {
 }
 
 const KNOB_BITS: u32 = 15;
-const TOGGLE_BASE: u32 = KNOB_BITS;
 
 /// Reproduces "knob position does not necessarily reflect the actual settings when using
-/// saved presets": every field holds its saved value until the knob differs from the value
-/// captured at `load`, then follows the knob for good (until the next `load`/`clear`).
+/// saved presets": each of the 15 knob / shift-layer fields holds its saved value until the
+/// knob differs from the value captured at `load`, then follows the knob for good (until the
+/// next `load`/`clear`).
 ///
-/// Toggles and global config (everything that is not one of the 15 knob / shift-layer
-/// fields) use the same rule so they stay controllable, but are not part of `overridden_mask`.
+/// Ruling R13: only those 15 fields and the effect are applied from a saved preset. Toggles
+/// (looper on/reverse/pre-FX/only/burst/quantize, reverse, hold, looper_speed_stepped) and
+/// global config (fade shape, loop order, hold style) always follow their params; saved data
+/// may still carry them (format compatibility) but they are ignored.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControlResolver {
     saved: Option<ControlState>,
@@ -242,45 +247,10 @@ impl ControlResolver {
             loop_fade: self.pick(12, s.loop_fade, c.loop_fade, k.loop_fade),
             looper_speed: self.pick(13, s.looper_speed, c.looper_speed, k.looper_speed),
             reverb_mode: self.pick(14, s.reverb_mode, c.reverb_mode, k.reverb_mode),
-            looper_speed_stepped: self.pick(
-                TOGGLE_BASE,
-                s.looper_speed_stepped,
-                c.looper_speed_stepped,
-                k.looper_speed_stepped,
-            ),
-            looper_on: self.pick(TOGGLE_BASE + 1, s.looper_on, c.looper_on, k.looper_on),
-            looper_reverse: self.pick(
-                TOGGLE_BASE + 2,
-                s.looper_reverse,
-                c.looper_reverse,
-                k.looper_reverse,
-            ),
-            looper_pre_fx: self.pick(
-                TOGGLE_BASE + 3,
-                s.looper_pre_fx,
-                c.looper_pre_fx,
-                k.looper_pre_fx,
-            ),
-            looper_only: self.pick(TOGGLE_BASE + 4, s.looper_only, c.looper_only, k.looper_only),
-            looper_burst: self.pick(
-                TOGGLE_BASE + 5,
-                s.looper_burst,
-                c.looper_burst,
-                k.looper_burst,
-            ),
-            looper_quantize: self.pick(
-                TOGGLE_BASE + 6,
-                s.looper_quantize,
-                c.looper_quantize,
-                k.looper_quantize,
-            ),
-            reverse: self.pick(TOGGLE_BASE + 7, s.reverse, c.reverse, k.reverse),
-            hold: self.pick(TOGGLE_BASE + 8, s.hold, c.hold, k.hold),
-            fade_shape: self.pick(TOGGLE_BASE + 9, s.fade_shape, c.fade_shape, k.fade_shape),
-            loop_order: self.pick(TOGGLE_BASE + 10, s.loop_order, c.loop_order, k.loop_order),
-            hold_style: self.pick(TOGGLE_BASE + 11, s.hold_style, c.hold_style, k.hold_style),
             // The engine always receives the factory effect of the loaded user preset.
             preset: s.preset,
+            // R13: toggles (incl. looper_speed_stepped) and global config follow the params.
+            ..*k
         }
     }
 }

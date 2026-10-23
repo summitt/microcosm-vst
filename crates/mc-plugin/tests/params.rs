@@ -1,4 +1,7 @@
-use mc_dsp::{looper_speed_ratio, Actions, ControlState, PresetId, ReverbMode, Subdivision};
+use mc_dsp::{
+    looper_speed_ratio, Actions, ControlState, FadeShape, HoldStyle, LoopOrder, PresetId,
+    ReverbMode, Subdivision,
+};
 use mc_plugin::params::{looper_speed_knob, MicrocosmParams, TriggerEdges, TriggerLevels};
 use mc_plugin::user_presets::{
     ControlResolver, PresetClipboard, PresetOps, PresetSession, UserPreset, UserPresets,
@@ -160,7 +163,6 @@ const MIX_BIT: u32 = 1 << 3;
 fn resolver_untouched_fields_keep_saved_and_clear_follows_knobs() {
     let saved = ControlState {
         filter: 0.1,
-        looper_on: true,
         preset: PresetId(5),
         ..Default::default()
     };
@@ -169,10 +171,65 @@ fn resolver_untouched_fields_keep_saved_and_clear_follows_knobs() {
     r.load(&saved, &knobs);
     let out = r.resolve(&knobs);
     assert_eq!(out.filter, 0.1);
-    assert!(out.looper_on);
     assert_eq!(out.preset, PresetId(5));
     r.clear();
     assert_eq!(r.resolve(&knobs), knobs);
+}
+
+/// Ruling R13: a saved preset only applies the 15 knob/shift fields (and its effect);
+/// toggles and global config always follow their params.
+#[test]
+fn resolver_applies_only_knob_fields() {
+    let saved = ControlState {
+        mix: 0.2,
+        reverb_mode: ReverbMode::Ambient,
+        looper_speed: 0.9,
+        looper_speed_stepped: false,
+        looper_on: true,
+        looper_reverse: true,
+        looper_pre_fx: true,
+        looper_only: true,
+        looper_burst: true,
+        looper_quantize: true,
+        reverse: true,
+        hold: true,
+        fade_shape: FadeShape::OutOnly,
+        loop_order: LoopOrder::RecDubPlay,
+        hold_style: HoldStyle::Momentary,
+        preset: PresetId(5),
+        ..Default::default()
+    };
+    let knobs = ControlState::default();
+    let mut r = ControlResolver::default();
+    r.load(&saved, &knobs);
+    let out = r.resolve(&knobs);
+    // Knob/shift fields and the effect come from the preset ...
+    assert_eq!(out.mix, 0.2);
+    assert_eq!(out.reverb_mode, ReverbMode::Ambient);
+    assert_eq!(out.looper_speed, 0.9);
+    assert_eq!(out.preset, PresetId(5));
+    // ... everything else follows the params.
+    let expect = ControlState {
+        mix: out.mix,
+        reverb_mode: out.reverb_mode,
+        looper_speed: out.looper_speed,
+        preset: out.preset,
+        ..knobs
+    };
+    assert_eq!(out, expect);
+    // Toggles change immediately and do not touch the override mask.
+    let flipped = ControlState {
+        looper_on: true,
+        hold: true,
+        looper_speed_stepped: false,
+        hold_style: HoldStyle::Momentary,
+        ..knobs
+    };
+    let out = r.resolve(&flipped);
+    assert!(out.looper_on && out.hold && !out.looper_speed_stepped);
+    assert_eq!(out.hold_style, HoldStyle::Momentary);
+    assert_eq!(out.mix, 0.2);
+    assert_eq!(r.overridden_mask(), (1 << 15) - 1);
 }
 
 #[test]
