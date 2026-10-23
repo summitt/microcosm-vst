@@ -31,7 +31,7 @@ rm -rf ~/Library/Audio/Plug-Ins/VST3/Microcosm.vst3
 
 ## What works now
 
-- VST3 effect "Microcosm" by Hologram, stereo in/out, with the egui pedal-face editor.
+- VST3 effect "Microcosm" by Hologram, stereo in/out, with the egui pedal-face editor. The input is summed to mono, (L+R)/2, like the pedal: stereo width collapses and hard-panned material comes through 6 dB down.
 - All pedal parameters exposed for host automation, plus the 60-position preset selector and user presets (saved with the host session).
 - Host tempo drives effect timing (strip shows "(host)" while playing, "(free)" when the transport is stopped).
 - The engine runs at 48 kHz in 16-sample blocks; the host adapter resamples for other rates and handles odd buffer sizes.
@@ -55,5 +55,5 @@ Parameter IDs are permanent. See the parameter table in
 6. Rotate the selector through all 60 positions; names match the PC chart.
 7. Automate Mix and Preset from the arrangement; the UI follows.
 8. Save and reopen the Live set; parameters and user presets are restored.
-9. Close and reopen the editor 5x; no crash.
+9. Close and reopen the editor 5×; no crash.
 10. Audio passes through dry (placeholder) with no clicks at 44.1 kHz and 48 kHz.
