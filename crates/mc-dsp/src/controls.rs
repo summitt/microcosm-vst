@@ -59,25 +59,39 @@ pub enum HoldStyle { Toggle, Momentary }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControlState {
-    // knobs
+    // knobs: the firmware has no constant; each takes the pot position at its first scan.
+    // The defaults are the plugin's own (a fresh instance is audible and open).
+    /// Pot (no firmware constant).
     pub activity: f32,
+    /// Pot (no firmware constant).
     pub shape: f32,
+    /// Pot (no firmware constant).
     pub filter: f32,
+    /// Pot (no firmware constant).
     pub mix: f32,
+    /// Pot (no firmware constant).
     pub repeats: f32,
+    /// Pot (no firmware constant).
     pub space: f32,
+    /// Pot (no firmware constant).
     pub loop_level: f32,
+    /// Pot: the Time knob (no firmware constant).
     pub subdivision: Subdivision,
     // shift layer
+    /// Firmware power-on 0.0 (app+0x4B28, application constructor FUN_080DB666).
     pub mod_rate: f32,
     pub resonance: f32,
+    /// Firmware power-on 1.0 (app+0x4B34, FUN_080DB666).
     pub fx_volume: f32,
     pub mod_depth: f32,
     pub loop_fade: f32,
     pub looper_speed: f32,
     pub looper_speed_stepped: bool,
+    /// Firmware power-on: request 2, Large Hall (app+0x4B1C, FUN_080DB666).
     pub reverb_mode: ReverbMode,
     // toggles
+    // The looper toggles: saved. The firmware reads them from the looper config (7 bytes at
+    // app+0x234, FUN_080D7D40); all zero in the emulator, so the looper is off (Plan 6).
     pub looper_on: bool,
     pub looper_reverse: bool,
     pub looper_pre_fx: bool,
@@ -89,6 +103,8 @@ pub struct ControlState {
     // global config
     pub fade_shape: FadeShape,
     pub loop_order: LoopOrder,
+    /// Saved: config word app+0x704 via FUN_080DBFB4 (config.d); the constructor's default
+    /// block has 0 (toggle) there.
     pub hold_style: HoldStyle,
     pub preset: PresetId,
 }
@@ -104,14 +120,14 @@ impl Default for ControlState {
             space: 0.3,
             loop_level: 0.75,
             subdivision: Subdivision::Tap,
-            mod_rate: 0.5,
+            mod_rate: 0.0,
             resonance: 0.0,
-            fx_volume: 0.75,
+            fx_volume: 1.0,
             mod_depth: 0.0,
             loop_fade: 0.0,
             looper_speed: 0.575,
             looper_speed_stepped: true,
-            reverb_mode: ReverbMode::BrightRoom,
+            reverb_mode: ReverbMode::LargeHall,
             looper_on: false,
             looper_reverse: false,
             looper_pre_fx: false,

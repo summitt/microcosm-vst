@@ -101,7 +101,9 @@ fn control_state_defaults_and_serde_roundtrip() {
     assert_eq!(d.preset, PresetId(20));
     assert_eq!(d.looper_speed, 0.575);
     assert!(d.looper_speed_stepped);
-    assert_eq!(d.reverb_mode, ReverbMode::BrightRoom);
+    assert_eq!(d.reverb_mode, ReverbMode::LargeHall);
+    assert_eq!(d.mod_rate, 0.0);
+    assert_eq!(d.fx_volume, 1.0);
     let j = serde_json::to_string(&d).unwrap();
     let back: ControlState = serde_json::from_str(&j).unwrap();
     assert_eq!(d, back);
@@ -115,6 +117,6 @@ fn control_state_missing_fields_take_defaults() {
     // Enum serde names are stable.
     let j = serde_json::to_value(mc_dsp::ControlState::default()).unwrap();
     assert_eq!(j["subdivision"], "Tap");
-    assert_eq!(j["reverb_mode"], "BrightRoom");
+    assert_eq!(j["reverb_mode"], "LargeHall");
     assert_eq!(j["hold_style"], "Toggle");
 }

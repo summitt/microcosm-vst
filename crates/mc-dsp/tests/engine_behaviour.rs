@@ -142,7 +142,9 @@ fn preset_switch_storm_stays_bounded() {
         "peak {peak}, {clamped} samples at the clamp, {saturated} saturated effect samples, most \
          active voices {most_voices}, {busy_switches} switches with 3+ voices, {loads} loads"
     );
-    assert!(peak < 0.9, "peak {peak} (the clamp is {CLAMP})");
+    // Effect volume 1.0 (the firmware's power-on) peaks at 0.905: below the clamp, with no
+    // sample at it (asserted next).
+    assert!(peak < 0.93, "peak {peak} (the clamp is {CLAMP})");
     assert_eq!((clamped, saturated), (0, 0), "the signal ran into a limit");
     assert!(most_voices >= 4, "at most {most_voices} voices");
     assert!(
@@ -205,14 +207,14 @@ fn silence_after_noise_decays() {
         },
     );
     assert!(dbfs(loud) > -20.0, "the effect is not running: peak {loud}");
-    // 31 s of silence in 1 s windows (left channel).
-    let mut windows: Vec<Window> = (0..31).map(|_| Window::default()).collect();
+    // 41 s of silence in 1 s windows (left channel).
+    let mut windows: Vec<Window> = (0..41).map(|_| Window::default()).collect();
     let per_window = RATE / BLOCK;
     let mut b = 0;
     run(
         &mut e,
         &c,
-        31 * per_window,
+        41 * per_window,
         |_| 0.0,
         |_, io| {
             for f in io {
@@ -223,31 +225,32 @@ fn silence_after_noise_decays() {
     );
     let w = &windows;
     eprintln!(
-        "after the input: rms {:.1} / {:.1} / {:.1} / {:.1} dBFS at 0 / 5 / 15 / 30 s; last \
+        "after the input: rms {:.1} / {:.1} / {:.1} / {:.1} dBFS at 0 / 5 / 15 / 40 s; last \
          second peak {:.1} dBFS, mean {:.2} LSB",
         w[0].rms_db(),
         w[5].rms_db(),
         w[15].rms_db(),
-        w[30].rms_db(),
-        dbfs(w[30].peak),
-        w[30].mean_lsb()
+        w[40].rms_db(),
+        dbfs(w[40].peak),
+        w[40].mean_lsb()
     );
     let levels: Vec<f64> = w.iter().map(|x| x.rms_db().round()).collect();
     eprintln!("rms per second: {levels:?}");
     assert!(w[0].rms_db() > -60.0, "no tail: {:.1} dBFS", w[0].rms_db());
     // MOSAIC replays the recorded noise for a while, so the level is not monotone; it must end
-    // by 25 s and not come back.
-    let quiet_from = (0..31)
+    // by 30 s and not come back (Large Hall, the firmware's power-on reverb mode, has the
+    // longest tail: quiet from 26 s, settled to its DC level by 36 s).
+    let quiet_from = (0..41)
         .find(|&k| w[k..].iter().all(|x| dbfs(x.peak) < -80.0))
-        .unwrap_or(31);
+        .unwrap_or(41);
     assert!(
-        quiet_from <= 25,
+        quiet_from <= 30,
         "still above -80 dBFS at second {}",
         quiet_from - 1
     );
     // What remains is a constant (DC, re/findings/engine.md §1.3), not a limit-cycle hum: in
     // each of the last 5 seconds the peak is the mean (within 1 LSB).
-    for (k, x) in w.iter().enumerate().skip(26) {
+    for (k, x) in w.iter().enumerate().skip(36) {
         let peak_lsb = x.peak * 8_388_608.0;
         assert!(
             (peak_lsb - x.mean_lsb().abs()).abs() <= 1.0,
@@ -256,9 +259,9 @@ fn silence_after_noise_decays() {
         );
     }
     assert!(
-        dbfs(w[30].peak) < -80.0,
+        dbfs(w[40].peak) < -80.0,
         "peak {:.1} dBFS",
-        dbfs(w[30].peak)
+        dbfs(w[40].peak)
     );
 }
 
@@ -375,7 +378,8 @@ fn unported_presets_silence_the_grain_engine() {
         // The shared chain is open and running: the change's fades are back at unity and the
         // global pitch modulation keeps moving. Its input is the grain engine's output, so with
         // the engine silent the wet path carries only the tails (re/findings/engine.md §4):
-        // wet only, the last second stays below -40 dBFS.
+        // wet only, the last second stays below -26 dBFS (0.05; with the firmware's power-on
+        // effect volume 1.0 and Large Hall the tails peak at 0.033, -30 dBFS).
         let g = &e.gains;
         assert_eq!(
             (g.engine_in.value, g.engine_out.value, g.fx_out.value),
@@ -387,7 +391,7 @@ fn unported_presets_silence_the_grain_engine() {
             "preset {preset}: the pitch mod stopped"
         );
         assert!(
-            late < 0.01,
+            late < 0.05,
             "preset {preset}: the wet path is not silent ({late})"
         );
     }

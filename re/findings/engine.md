@@ -247,9 +247,12 @@ before; the dry path is unchanged.
 - The boot takes about 2 s of audio before MOSAIC A is loaded (5 910 blocks after the pot
   scan); the plugin may want to run it silently on activation (as mc-ref's pre-roll does).
 - `Engine::reset` re-creates the engine (allocates): not for the audio thread.
-- The Shift-layer defaults of `ControlState` (effect volume 0.75, mod rate 0.5, reverb mode
-  Bright Room) differ from the firmware's power-on (1.0, 0, request 2); they apply as changes in
-  the first block. The parity tests pass the firmware's values.
+- The Shift-layer defaults of `ControlState` are the firmware's power-on values (effect volume
+  1.0, mod rate 0, reverb mode request 2 = Large Hall; Plan 4 Task 2, hold-reverse-survey.md
+  §5), so they make no change in the first block, and the parity tests use
+  `ControlState::default()` without overrides. `defaults_match_firmware_power_on` proves it.
+  Fields without a firmware constant keep the plugin's defaults and name their source (pot or
+  saved) in their doc comment.
 - Input mode 0 (mono) ignores the DAW's right input.
 - **Polarity.** The firmware negates its input and not its output (audio-io.md), so the dry path
   is inverted: `out = -FIR(in) · dry + wet`. Faithful, but the pedal's analog stages probably

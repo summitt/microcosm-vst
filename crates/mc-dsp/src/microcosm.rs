@@ -32,7 +32,7 @@ use crate::chain::reverb::Reverb;
 use crate::control::knobs::{filter_cutoff, knob_curve, shape_code};
 use crate::control::knobs::{KnobLayer, KnobTargets};
 use crate::control::tick::{ControlClock, LayerClock, PresetLayer, TickModules};
-use crate::controls::{ControlState, ReverbMode};
+use crate::controls::ControlState;
 use crate::engine::{Actions, BlockContext, Engine, EngineStatus, LooperState};
 use crate::fixed::{add_sat, mul_fr_t, Fr32};
 use crate::presets::{PresetId, ProgramLayer, DESCRIPTOR_STEPS};
@@ -227,10 +227,6 @@ impl MicrocosmEngine {
             repeats: 0.0,
             space: 0.0,
             loop_level: 0.0,
-            mod_rate: 0.0,
-            fx_volume: POWER_ON_FX_VOLUME,
-            mod_depth: 0.0,
-            reverb_mode: ReverbMode::LargeHall,
             ..ControlState::default()
         };
         let mut clock = ControlClock::new();

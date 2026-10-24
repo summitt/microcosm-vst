@@ -31,6 +31,7 @@ use mc_diff::decode::{
 };
 use mc_diff::{elf, mosaic_a, noise_block};
 use mc_dsp::chain::input::{f32_to_word, word_to_f32};
+use mc_dsp::control::knobs::{KnobLayer, KnobTargets};
 use mc_dsp::voice::GrainEngine;
 use mc_dsp::{Actions, BlockContext, ControlState, Engine, MicrocosmEngine, BLOCK};
 
@@ -468,8 +469,7 @@ fn engine_cold_start_matches_mc_ref() {
     let boot_blocks = (m.read_u32(0x11B0_0968) / 16) as usize;
     let mut e = MicrocosmEngine::new();
     // The pots read 0 in the emulator: every knob fully counter-clockwise (Time: 1/4). The
-    // Shift layer at the firmware's power-on values (effect volume 1, mod rate and depth 0,
-    // reverb mode request 2).
+    // Shift layer is `ControlState::default()`, the firmware's power-on values.
     let mut c = ControlState {
         activity: 0.0,
         shape: 0.0,
@@ -479,10 +479,6 @@ fn engine_cold_start_matches_mc_ref() {
         space: 0.0,
         loop_level: 0.0,
         subdivision: mc_dsp::Subdivision::Quarter,
-        mod_rate: 0.0,
-        fx_volume: 1.0,
-        mod_depth: 0.0,
-        reverb_mode: mc_dsp::ReverbMode::LargeHall,
         ..ControlState::default()
     };
     let silence = [[0; 2]; FRAMES];
@@ -530,4 +526,48 @@ fn engine_cold_start_matches_mc_ref() {
         wet_blocks > 10_000 && voiced_blocks > 5000,
         "{wet_blocks} / {voiced_blocks}"
     );
+}
+
+/// `ControlState::default()` carries the firmware's power-on values where the firmware has a
+/// constant (the application constructor FUN_080DB666): effect volume 1.0, mod rate 0, reverb
+/// mode request 2. The knob targets they map to equal the booted firmware's, and the engine
+/// at power-on makes no change for them in its first block.
+#[test]
+fn defaults_match_firmware_power_on() {
+    let m = bfin_emu::boot::boot(&elf()).unwrap();
+    let app_float = |off: u32| f32::from_bits(m.read_u32(mc_diff::decode::APP + off));
+    // The firmware, after boot: app+0x4B28 mod rate, +0x4B34 effect volume, +0x4B1C reverb
+    // request (a float).
+    let (fw_mod_rate, fw_fx_volume, fw_reverb) =
+        (app_float(0x4B28), app_float(0x4B34), app_float(0x4B1C));
+    assert_eq!(fw_mod_rate, 0.0);
+    assert_eq!(fw_fx_volume, 1.0);
+    assert_eq!(fw_reverb, 2.0);
+
+    // The defaults through the knob layer reach the same targets.
+    let c = ControlState::default();
+    let mut t = KnobTargets::default();
+    KnobLayer::new().apply_all(&c, &mut t);
+    assert_eq!(t.mod_rate.to_bits(), fw_mod_rate.to_bits());
+    assert_eq!(t.fx_volume.to_bits(), fw_fx_volume.to_bits());
+    assert_eq!(f32::from(t.reverb_mode).to_bits(), fw_reverb.to_bits());
+    assert_eq!(c.reverb_mode, mc_dsp::ReverbMode::LargeHall);
+
+    // The engine at power-on: the default Shift layer is no change, so the first block starts
+    // no glide and no reverb mode sequence.
+    let mut e = MicrocosmEngine::new();
+    let mut probe = KnobTargets::default();
+    KnobLayer::new().apply(&c, &e.controls, &mut probe);
+    assert!(
+        !probe.changed.mod_rate && !probe.changed.fx_volume && !probe.changed.reverb_mode,
+        "{:?}",
+        probe.changed
+    );
+    let (gains, clock, pitch_mod, knobs) =
+        (e.gains, e.clock.clone(), e.pitch_mod.clone(), e.knobs);
+    e.apply_controls(&c);
+    assert_eq!(e.gains, gains, "gains changed (a glide started)");
+    assert_eq!(e.clock, clock, "reverb sequence or clock changed");
+    assert_eq!(e.pitch_mod, pitch_mod, "mod rate changed");
+    assert_eq!(e.knobs, knobs, "knob targets changed");
 }

@@ -1452,6 +1452,16 @@ pub fn decode_engine(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::MicrocosmE
         space: knob(KNOB_SPACE),
         loop_level: knob(KNOB_LOOP_LEVEL),
         subdivision,
+        // The Shift layer as the snapshot holds it (the power-on values, or what the fixture's
+        // MIDI changed).
+        mod_rate: float(&app, 0x4B28),
+        fx_volume: float(&app, 0x4B34),
+        reverb_mode: [
+            mc_dsp::ReverbMode::BrightRoom,
+            mc_dsp::ReverbMode::DarkMedium,
+            mc_dsp::ReverbMode::LargeHall,
+            mc_dsp::ReverbMode::Ambient,
+        ][usize::from(clock.reverb.requested)],
         preset: PresetId(layer.loaded as u8),
         ..mc_dsp::ControlState::default()
     };
