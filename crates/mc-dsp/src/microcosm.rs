@@ -14,8 +14,10 @@
 //! 4. the onset level to the program layer, then [`ControlClock::block`] (the 1 ms tick with
 //!    the preset load and the preset's per-tick program).
 //!
-//! The looper (Plan 6), Hold and Reverse (Plan 4) are not ported: their "off" paths are the
-//! firmware's, their "on" paths pass the audio through unchanged.
+//! Hold is the firmware's: `ControlState::hold` reaches the Hold setter
+//! ([`crate::control::hold::HoldControl`]) through [`MicrocosmEngine::apply_controls`]. The
+//! looper (Plan 6) and Reverse (Plan 4, Task 4) are not ported: their controls are ignored and
+//! the engine runs their "off" paths, the firmware's power-on state.
 //!
 //! Channels: the firmware's `L` is the channel of the second codec word (its mono input, obj+
 //! 0x9CC), `R` the first word's (obj+0xA0C). The DAW's left channel is the firmware's `L`
@@ -276,8 +278,12 @@ impl MicrocosmEngine {
     }
 
     /// The controls that changed since the last block, through the knob curves to their
-    /// setters (the firmware's knob and CC handlers), and a preset change. Until the first pot
-    /// scan the knobs keep their power-on values (the scan applies the host's).
+    /// setters (the firmware's knob and CC handlers), Hold (CC 48's setter FUN_080D7BE0) and a
+    /// preset change, in that order. Until the first pot scan the knobs keep their power-on
+    /// values (the scan applies the host's). Only a change runs a setter: an unchanged Hold
+    /// never re-arms the capture, as a repeated CC 48 = 127 would on the pedal. A Hold request
+    /// while not engaged is dropped, as the firmware drops it ([`EngineStatus::hold`] says
+    /// what is engaged).
     pub fn apply_controls(&mut self, c: &ControlState) {
         if self.boot.engage {
             self.boot.engage = false;
@@ -293,18 +299,27 @@ impl MicrocosmEngine {
         }
         self.knob_layer.apply(&c, &self.controls, &mut self.knobs);
         self.drive_knobs();
+        if c.hold != self.controls.hold {
+            let engaged = self.layer.control.onsets_enabled;
+            let clock = self.clock.clock.sample_clock;
+            self.clock.hold.set(c.hold, engaged, &mut self.grain, clock);
+        }
         if c.preset != self.controls.preset {
             self.select_preset(c.preset);
         }
         self.controls = c;
     }
 
-    /// The footswitch engage FUN_080DBEEC: onsets enabled, Hold released (Plan 4: off), the
+    /// The footswitch engage FUN_080DBEEC: onsets enabled, Hold released if it is on, the
     /// onsets cleared, engaged (FUN_11A01BCE); past the first second also the reverb sequence
     /// (state 6) and the effect path's ramps and the engine fade to unity. (The looper's
     /// request is Plan 6's.)
     pub fn engage(&mut self) {
         self.layer.control.onsets_enabled = true;
+        if self.clock.hold.on {
+            let clock = self.clock.clock.sample_clock;
+            self.clock.hold.release(&mut self.grain, clock);
+        }
         self.grain.request_clear_onsets();
         let g = &mut self.gains;
         g.relay_pending = true;
@@ -350,6 +365,8 @@ impl MicrocosmEngine {
             &mut self.grain,
             &mut self.gains,
         );
+        // The selection also shows the preset's variant on the UI, which the Hold LED reads.
+        self.clock.hold.led.show_preset(self.layer.requested);
     }
 
     /// One block: controls, clock, the main block process on codec words (`[first, second]`
@@ -784,6 +801,7 @@ impl Engine for MicrocosmEngine {
             looper,
             loop_pos_s: 0.0,
             loop_len_s: 0.0,
+            hold: self.clock.hold.on,
         }
     }
 }

@@ -14,6 +14,7 @@ use crate::chain::gains::Gains;
 use crate::chain::lowpass::{CutoffGlide, ResonantFilter};
 use crate::chain::pitch_mod::{DepthControl, PitchMod};
 use crate::chain::reverb::Reverb;
+use crate::control::hold::{HoldControl, UI_TICKS};
 use crate::control::knobs::{subdivision_index, KnobTargets};
 use crate::rom::{f2i, i_div, i_mod, u2f};
 use crate::voice::{GrainEngine, Launcher};
@@ -485,8 +486,9 @@ pub struct LayerClock<'a> {
     pub clock: &'a mut Clock,
     /// The preset applies write the maximum voice index (0x0800D450).
     pub governor: &'a mut Governor,
-    /// Hold is engaged (app+0x58).
-    pub hold: bool,
+    /// The Hold sampler: engaged (app+0x58, `hold.on`), and its setter for the preset load's
+    /// release.
+    pub hold: &'a mut HoldControl,
     pub looper: LooperFlags,
 }
 
@@ -532,9 +534,12 @@ pub struct ControlClock {
     /// The Filter cutoff glide (Task 7).
     pub cutoff: CutoffGlide,
     pub reverb: ReverbSequence,
-    /// The Hold sampler is engaged (app+0x58; Plan 4): the clock wrap then keeps the engine's
-    /// onset and launcher state.
-    pub hold: bool,
+    /// The Hold sampler (app+0x58 and its setter FUN_080D7BE0): while it is engaged the clock
+    /// wrap keeps the engine's onset and launcher state.
+    pub hold: HoldControl,
+    /// The timer ticks since the last UI update, 0..11 [0x08012148]: the UI update (the Hold
+    /// LED's steps) runs on the tick that finds it 0.
+    pub ui_ticks: u32,
     /// The step index last reported in [`TickEvents::step`].
     reported_step: i32,
 }
@@ -556,7 +561,8 @@ impl ControlClock {
             depth: DepthControl::new(),
             cutoff: CutoffGlide::new(),
             reverb: ReverbSequence::new(),
-            hold: false,
+            hold: HoldControl::new(),
+            ui_ticks: 0,
             reported_step: 0,
         }
     }
@@ -651,11 +657,17 @@ impl ControlClock {
         self.clock.sample_clock
     }
 
-    /// After a block's audio: the 1 ms tick when it is due (FUN_080E0BF0).
+    /// After a block's audio: the 1 ms tick when it is due (FUN_080E0BF0): the tempo clock
+    /// with the mode tick, then on every 12th tick the UI update (only the Hold LED's steps
+    /// reach the engine: [`crate::control::hold::HoldLed`]).
     pub fn block(&mut self, m: &mut TickModules<'_>, layer: &mut dyn PresetLayer) -> TickEvents {
         let tick = self.clock.tick_due();
         if tick {
             self.tempo_clock(None, m, layer);
+            if self.ui_ticks == 0 {
+                self.hold.led.ui_update(self.clock.sample_clock, m.engine);
+            }
+            self.ui_ticks = (self.ui_ticks + 1) % UI_TICKS;
         }
         let step = (self.clock.step != self.reported_step).then(|| {
             self.reported_step = self.clock.step;
@@ -711,7 +723,7 @@ impl ControlClock {
         layer.mode_tick_start(&mut self.layer_clock(), m);
         self.reverb.tick(self.clock.sample_clock, m.reverb, m.gains);
         if self.clock.wrapped {
-            if !self.hold {
+            if !self.hold.on {
                 m.engine.request_clear_trigger_times();
                 m.engine.request_clear_onsets();
                 for l in &mut m.engine.launchers {
@@ -766,7 +778,7 @@ impl ControlClock {
         LayerClock {
             clock: &mut self.clock,
             governor: &mut self.governor,
-            hold: self.hold,
+            hold: &mut self.hold,
             looper: self.looper,
         }
     }

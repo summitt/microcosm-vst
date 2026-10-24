@@ -1,5 +1,6 @@
-//! `MicrocosmEngine` behaviour the firmware comparison does not cover (Review Focus 2, 4, 5):
-//! preset switching mid-audio, the decay of the tails after loud input, and the render speed.
+//! `MicrocosmEngine` behaviour the firmware comparison does not cover (Plan 3 Review Focus 2, 4,
+//! 5; Plan 4 Review Focus 1, 3): preset switching mid-audio, the decay of the tails after loud
+//! input, the render speed, Hold held for a minute and Hold automated rapidly.
 
 use std::time::Instant;
 
@@ -447,4 +448,114 @@ fn reports_dry_latency_and_looper_status() {
     assert_eq!(e.status().looper, mc_dsp::LooperState::Armed);
     assert!(mc_dsp::is_ported(PresetId(20)) && mc_dsp::is_ported(PresetId(23)));
     assert!(!mc_dsp::is_ported(PresetId(19)) && !mc_dsp::is_ported(PresetId(44)));
+}
+
+/// A digest of the grain engine's record buffer (to see whether anything was written).
+fn record_digest(e: &MicrocosmEngine) -> u64 {
+    let n = mc_dsp::voice::voice::RECORD_LEN;
+    (0..n).fold(0xCBF2_9CE4_8422_2325u64, |h, i| {
+        let (l, r) = e.grain.record.read(i);
+        let w = (u64::from(l as u32) << 32) | u64::from(r as u32);
+        (h ^ w).wrapping_mul(0x100_0000_01B3)
+    })
+}
+
+/// Review Focus 1: Hold engaged on noise, then 60 s of silence in. The capture fades and
+/// stops 0x60000 samples (8.2 s) after the engage: from then on the record buffer and the
+/// record level stay as they are. The frozen grains keep playing it, finite and bounded.
+#[test]
+fn hold_for_a_minute_stays_frozen_and_bounded() {
+    let c = wet_only();
+    let mut e = booted(&c);
+    let mut noise = Noise(0x401D_0060);
+    let mut io = [[0.0f32; 2]; BLOCK];
+    let mut feed = |e: &mut MicrocosmEngine, c: &ControlState, blocks: usize, loud: bool| {
+        let mut w = Window::default();
+        for _ in 0..blocks {
+            for f in io.iter_mut() {
+                let x = if loud { noise.next(0.5) } else { 0.0 };
+                *f = [x, x];
+            }
+            e.process_block(&mut io, &CTX, c, Actions::empty());
+            for f in &io {
+                assert!(f[0].is_finite() && f[1].is_finite(), "non-finite output");
+                assert!(
+                    f[0].abs() <= 1.0 && f[1].abs() <= 1.0,
+                    "output {f:?} past full scale"
+                );
+                w.add(f[0]);
+            }
+        }
+        w
+    };
+    feed(&mut e, &c, 2 * RATE / BLOCK, true);
+    let held = ControlState { hold: true, ..c };
+    let engaged_at = e.clock.clock.sample_clock;
+    feed(&mut e, &held, RATE / BLOCK, true);
+    assert!(e.status().hold && e.grain.hold == 1, "Hold not engaged");
+    // Silence from 1 s on; the capture ends 8.2 s after the engage.
+    feed(&mut e, &held, 7 * RATE / BLOCK, false);
+    let mut stopped = None;
+    let mut late = Window::default();
+    // After iteration `s`, `s` seconds of silence have run.
+    for s in 8..=60 {
+        let w = feed(&mut e, &held, RATE / BLOCK, false);
+        let since = e.clock.clock.sample_clock.wrapping_sub(engaged_at);
+        if since > 0x6_0000 && stopped.is_none() {
+            stopped = Some((record_digest(&e), e.grain.record_level));
+        }
+        if s > 50 {
+            late.sq += w.sq;
+            late.n += w.n;
+        }
+    }
+    let (digest, level) = stopped.expect("the hold never passed 8.2 s");
+    assert_eq!(
+        record_digest(&e),
+        digest,
+        "the record buffer changed after the capture stopped"
+    );
+    assert_eq!(
+        e.grain.record_level, level,
+        "the record level moved after the capture stopped"
+    );
+    // The fade's level at the stop: (1 - 1e-5)^381 216 ≈ 0.022 of full.
+    let g = f64::from(level) / f64::from(i32::MAX);
+    assert!((0.015..0.03).contains(&g), "record level {g} at the stop");
+    assert!(e.status().hold, "Hold dropped");
+    let rms = late.rms_db();
+    eprintln!("held, 50-60 s of silence: RMS {rms:.1} dBFS, record level at the stop {g:.4}");
+    assert!(rms > -60.0, "the frozen grains went quiet: {rms:.1} dBFS");
+}
+
+/// Review Focus 3: a host toggling Hold every 10 ms for 10 s, on noise: finite, bounded
+/// output, and the engine's Hold is the last value sent.
+#[test]
+fn hold_toggle_storm_stays_bounded() {
+    let c = wet_only();
+    let mut e = booted(&c);
+    let mut noise = Noise(0x401D_5707);
+    let mut c = c;
+    let per_toggle = RATE / 100 / BLOCK;
+    let mut peak = 0.0f32;
+    for b in 0..10 * RATE / BLOCK {
+        if b % per_toggle == 0 {
+            c.hold = !c.hold;
+        }
+        let mut io: [[f32; 2]; BLOCK] = std::array::from_fn(|_| {
+            let x = noise.next(0.5);
+            [x, x]
+        });
+        e.process_block(&mut io, &CTX, &c, Actions::empty());
+        for f in &io {
+            assert!(
+                f[0].is_finite() && f[1].is_finite(),
+                "block {b}: non-finite output"
+            );
+            peak = peak.max(f[0].abs()).max(f[1].abs());
+        }
+        assert_eq!(e.status().hold, c.hold, "block {b}: status().hold");
+    }
+    eprintln!("toggle storm peak {peak}");
+    assert!(peak <= CLAMP, "peak {peak} past the output clamp");
 }

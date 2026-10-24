@@ -50,6 +50,9 @@ pub struct EngineStatus {
     pub looper: LooperState,
     pub loop_pos_s: f32,
     pub loop_len_s: f32,
+    /// The Hold sampler is engaged (the firmware's app+0x58). It can differ from
+    /// `ControlState::hold`: a request while the pedal is not engaged is dropped.
+    pub hold: bool,
 }
 
 pub trait Engine: Send {

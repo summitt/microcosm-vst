@@ -27,6 +27,6 @@ impl Engine for DryEngine {
     }
     fn status(&self) -> EngineStatus {
         let looper = if self.looper_on { LooperState::Armed } else { LooperState::Off };
-        EngineStatus { looper, loop_pos_s: 0.0, loop_len_s: 0.0 }
+        EngineStatus { looper, loop_pos_s: 0.0, loop_len_s: 0.0, hold: false }
     }
 }

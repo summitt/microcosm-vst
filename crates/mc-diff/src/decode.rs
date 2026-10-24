@@ -1170,9 +1170,44 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
         requested: float(&app, 0x4B1C) as u8,
         trails_step: float(&app, 0x670),
     };
-    c.hold = flag(app[0x58]);
+    c.hold = mc_dsp::control::hold::HoldControl {
+        on: flag(app[0x58]),
+        led: decode_hold_led(&read),
+    };
+    c.ui_ticks = w(UI_TICKS) as u32;
     c.set_reported_step(c.clock.step);
     c
+}
+
+/// The timer callback's UI-update counter (FUN_080E0BF0).
+pub const UI_TICKS: u32 = 0x0801_2148;
+/// The Hold LED's animation object, the variant light it last showed and the UI object.
+pub const HOLD_LED: u32 = 0x8400_417C;
+pub const HOLD_LED_SHOWN: u32 = 0x1190_37F0;
+pub const UI_OBJ: u32 = 0x0800_418C;
+
+/// The Hold LED's blink ([`mc_dsp::control::hold::HoldLed`]) from its animation object. Panics
+/// if the object is not the mode-2 blink of 8 steps the port models, or a flag is not 0/1.
+pub fn decode_hold_led(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::control::hold::HoldLed {
+    let o = read(HOLD_LED, 0x100);
+    let flag = |off: usize| match o[off] {
+        0 => false,
+        1 => true,
+        x => panic!("Hold LED: byte +{off:#x} is {x}, not a flag"),
+    };
+    assert_eq!(word(&o, 0xF0), 2, "Hold LED: not mode 2");
+    assert_eq!(word(&o, 0x20), 8, "Hold LED: not 8 steps");
+    mc_dsp::control::hold::HoldLed {
+        start_pending: flag(0x34),
+        stop_pending: flag(0xED),
+        running: !flag(0xEC),
+        requested_at: word(&o, 0x50) as u32,
+        cycle_start: word(&o, 0x18) as u32,
+        step: word(&o, 0x2C),
+        variant: word(&o, 0xF8),
+        shown: word(&read(HOLD_LED_SHOWN, 4), 0),
+        ui_variant: word(&read(UI_OBJ + 0x80, 4), 0),
+    }
 }
 
 /// The audio object and its onset level (`EnvelopeFollower` output, 0x08004ED8), the input of
@@ -1463,6 +1498,7 @@ pub fn decode_engine(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::MicrocosmE
             mc_dsp::ReverbMode::Ambient,
         ][usize::from(clock.reverb.requested)],
         preset: PresetId(layer.loaded as u8),
+        hold: clock.hold.on,
         ..mc_dsp::ControlState::default()
     };
     let knobs = KnobTargets {

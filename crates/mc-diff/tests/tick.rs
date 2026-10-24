@@ -382,6 +382,11 @@ impl Run {
                         (false, false) => 3,
                     };
                     self.clock.set_reverb_state(state, &mut mods.reverb);
+                    if !engage {
+                        // The bypass FUN_080DC198 always releases Hold (FUN_080D7BE0(app, 0)).
+                        let clock = self.clock.clock.sample_clock;
+                        self.clock.hold.release(&mut self.engine, clock);
+                    }
                     mirrored = false;
                 }
             }

@@ -1,9 +1,11 @@
-# Hold and Reverse: survey for Plan 4
+# Hold and Reverse (Plan 4)
 
-This survey is the input for Plan 4's implementation plan. It traces Hold (the "hold sampler")
-and Reverse (the effect's playback direction) from each trigger to the audible effect. It says
-what the Rust port already models, how the emulator can drive both, and which plugin defaults
-differ from the firmware's power-on values.
+This note started as the survey for Plan 4's implementation plan. It traces Hold (the "hold
+sampler") and Reverse (the effect's playback direction) from each trigger to the audible effect.
+It says what the Rust port models, how the emulator drives both, and which plugin defaults
+differ from the firmware's power-on values. Since Task 3 it is also the clean-room spec of the
+Hold port: the app-level setter (§1.1), the Hold LED's draws from the shared random generator
+(§8), the answers to the open questions (§7) and the proof (§9).
 
 Every claim is tagged **[O]** (observed: seen in the decomp, asm, xrefs, a fixture snapshot or
 the Rust code) or **[I]** (inferred). The note describes behaviour, offsets and addresses only.
@@ -22,6 +24,10 @@ app+0x5C; 0x0801158C = app+0x47D0; 0x0800D971 = app+0xBB5; 0x0800D428 = app+0x66
 
 ## 0. Summary
 
+- **Task 3 ported Hold end to end** (`mc-dsp/src/control/hold.rs`, `MicrocosmEngine`): the
+  setter FUN_080D7BE0, the engage's release, the CC 48 path from `ControlState::hold` and the
+  Hold LED's random draws (§8, which the survey missed). It is bit-exact through
+  `MicrocosmEngine` (§9). The rest of this summary is the survey's starting point.
 - **The engine's Hold is already ported and differential-tested** [O]. This covers the setter
   FUN_080BB59A, the per-voice request FUN_080B8358, the frozen-record branch and onset ageing
   in FUN_080BA72C, the record_onset gate in FUN_080BA4A8, the voices' hold latches in the
@@ -59,8 +65,44 @@ app+0x5C; 0x0801158C = app+0x47D0; 0x0800D971 = app+0xBB5; 0x0800D428 = app+0x66
   byte +0x65).
 - `on != 0`: only if B[app+0x66C] (onsets enabled, i.e. engaged) != 0: B[app+0x58] = 1;
   FUN_080BB59A(engine, 1); FUN_080C7830(UI, 1) (LED blink via FUN_080C170E). **While bypassed,
-  Hold cannot engage** and the request is dropped.
-- Nothing else. It writes no gains, no fades and no clock.
+  Hold cannot engage** and the request is dropped. The engine setter gets exactly 1 (asm
+  0x080D7C04: `R1 = 1`), whatever non-zero `on` was.
+- Nothing else. It writes no gains, no fades and no clock. **But the LED call is not UI only**:
+  the blink it starts draws from the shared random generator (§8).
+
+Port (`HoldControl::set(on, engaged, engine, clock) -> bool`, `control/hold.rs`):
+```
+if !on:          on_flag = false; engine.set_hold(false, clock); led.stop()
+else if engaged: on_flag = true;  engine.set_hold(true, clock);  led.start(clock)
+return on_flag
+```
+`engaged` is `ProgramLayer::control.onsets_enabled` (app+0x66C). `HoldControl::release` is
+`set(false, …)`, the call the engage, the bypass and the "copy preset" control make.
+`HoldControl` replaces the old `ControlClock::hold: bool` (the same app+0x58), so the clock wrap,
+the preset load and MOSAIC read the flag the setter writes.
+
+Wiring (`MicrocosmEngine`):
+- `apply_controls`: knobs, then Hold, then a preset change. Hold runs only when
+  `ControlState::hold` differs from the last applied value (edge-triggered), at the clock
+  between blocks (`ControlClock::clock.sample_clock`, the firmware's clock when the MIDI
+  handler runs). An unchanged value never re-arms the capture.
+- `engage` (FUN_080DBEEC): onsets enabled, then `if on: release`, then the onset clear, in the
+  firmware's order (asm 0x080DBEF6–0x080DBF08).
+- `status().hold` is app+0x58. A request dropped by the gate leaves `ControlState::hold` on and
+  `status().hold` off, and since only an edge runs the setter, Hold stays off until the host
+  turns it off and on again. `MicrocosmEngine` engages at the boot's block 94; the plugin runs
+  the boot during `initialize`, so a host block always finds it engaged. A request can then be
+  dropped only while bypassed (Task 6) or by a `ControlState` given during the boot blocks, e.g.
+  a restored session (§7 Q4; Task 6 makes the plugin follow `status()`).
+- Preset loads: the factory branch's release runs only while Hold is off
+  (`ProgramLayer::select`, `hold_off_on_load && !hold`; checked against FUN_080DCE78
+  0x080DD5BE–0x080DD5D2: `if app+0xBB5 == 1 && app+0x58 == 0: FUN_080D7BE0(app, 0)`). Task 3
+  routes it through `HoldControl::release` (`LayerClock::hold` is now `&mut HoldControl`), so
+  the load also stops the LED (a pending stop the next UI update consumes), as the firmware's
+  setter does.
+- Test harnesses that drive the layers directly mirror the same calls: `mosaic.rs` sets the UI
+  variant after its preset request (`HoldLed::show_preset`), `tick.rs` releases Hold on its
+  bypass event (FUN_080DC198 always calls FUN_080D7BE0(app, 0)).
 
 ### 1.2 Triggers (every caller of FUN_080D7BE0, from xrefs)
 
@@ -106,8 +148,8 @@ The footswitch path, in more detail [O]:
 Tested: `hold_setter_matches_firmware` (200 calls near the clock wrap).
 
 No other writer of engine+0x1D8 was found [O]. FUN_080B7F70 writes voice+0x1D8 (the interval
-mode), not the engine. The engine process also handles `hold == 2` (no write, no advance), but
-no code was found that sets 2 [I: unreachable].
+mode), not the engine. The engine process also handles `hold == 2` (no write, no advance). No
+code sets 2: §7 Q2.
 
 ### 1.4 What changes while Hold is on (all ported; grain-engine.md §3, voice-trigger.md, voice-render.md)
 
@@ -173,15 +215,14 @@ has nothing to do here.
 | frozen record, onset ageing, record_onset gate, voice latches | ported, tested (engine `hold` 0/1/2 perturbed) | `voice/engine.rs:398, 505–553, 605–628`; `voice/voice.rs:736–745, 834–840, 920–925, 963–969` |
 | MOSAIC Hold branches (`ctx.hold` = app+0x58) | ported, tested with app+0x58 poked only | `presets/mosaic.rs:239, 280, 295, 409, 416, 440, 450` |
 | wrap and load gating | ported | `control/tick.rs:714`, `presets/layer.rs:179, 212` |
-| FUN_080D7BE0 (app+0x58 + engine + 0x66C gate) | **missing** | the only app-level Hold flag is `ControlClock::hold` (feeds `LayerClock`/`ProgramCtx`) |
-| `ControlState::hold` → setter (CC 48 semantics) | **missing**: `apply_controls` ignores it | `microcosm.rs:285` |
-| engage releases Hold | **missing** (comment "Plan 4: off") | `microcosm.rs:306–322` |
-| user-slot load's 12 × FUN_080BB59A(0) | missing | `presets/layer.rs:220` else-branch |
-| bypass FUN_080DC198, copy FUN_080D999A releases | missing (no firmware bypass/copy in the engine) | — |
+| FUN_080D7BE0 (app+0x58 + engine + 0x66C gate) | **ported** (Task 3) | `control/hold.rs` `HoldControl::set`; the flag is `ControlClock::hold.on` |
+| `ControlState::hold` → setter (CC 48 semantics) | **ported**, edge-triggered | `microcosm.rs` `apply_controls` |
+| engage releases Hold | **ported** | `microcosm.rs` `engage` |
+| the Hold LED's random draws (FUN_080C7830 → the blink, §8) | **ported** | `control/hold.rs` `HoldLed`, `control/tick.rs` `ControlClock::block` |
+| `status().hold` | **ported** (app+0x58) | `engine.rs` `EngineStatus::hold` |
+| user-slot load's 12 × FUN_080BB59A(0) | missing (user slots run no program; not provable in the emulator without SD-card presets) | `presets/layer.rs` `select` else-branch |
+| bypass FUN_080DC198, copy FUN_080D999A releases | Task 6: `HoldControl::release` through `Actions::HOLD_RELEASE` | — |
 | `hold_style` | UI only: firmware uses it only in FUN_080DEA88; the plugin's `Footswitches::right` already turns press/release into `hold` levels | `mc-plugin/src/gestures.rs:101–118` |
-
-`microcosm.rs:17` says the Hold and Reverse "on" paths pass the audio through unchanged. In fact
-the flags are simply ignored [O].
 
 ## 2. Reverse, end to end
 
@@ -254,18 +295,23 @@ All are in FUN_8C0498B0 and FUN_8C049134 (preset-mosaic.md §5, §7), ported in
 Those runs poke only app+0x58 (`Run::set_hold`, blocks 1000–2000 of each variant's CC-127 run),
 with the engine's own Hold off.
 
-| Path | Branch | Covered? |
-|---|---|---|
-| B–D apply: `site_time` base = clock if Hold else hold_clock | FUN_8C049134 (`mosaic.rs:239`) | **no**: every apply runs with Hold off |
-| step change: hold_clock refreshed only if `!hold` | `mosaic.rs:409` | yes (steps occur in the held stretch; `seen.held > 0` asserted) [I for this branch specifically] |
-| `forced = 1` if Hold and `active_voices == 0` | `mosaic.rs:416` | not asserted; needs a held stretch with no voice playing |
-| sites 2 and 3: `(!r || hold)` | `mosaic.rs:440, 450` | yes, in the held stretch [I] |
-| `after(n)`: clock + 2·sp when held | `mosaic.rs:280` | yes [I] |
-| target pass: speed-mode gain scaling only if `!hold` | `mosaic.rs:295` | yes [I] |
-| `set_direction_all(app+0x47D0 == 1)` | `mosaic.rs:502` | reverse = 1 **never** |
-| the trigger (FUN_080D6C96) refused by the frozen engine (`record_onset`) | `presets/control.rs`, `voice/engine.rs:398` | **no** in MOSAIC (engine Hold off); yes in `grain_engine.rs` direct calls |
-| load with Hold on (no clear-onsets, no release) | `layer.rs:179, 212` | no |
-| clock wrap with Hold on | `tick.rs:714` | no (the wrap is 30 min in) |
+The last column is Task 3's coverage through `MicrocosmEngine` with the engine's Hold truly
+engaged (CC 48), from `crates/mc-diff/tests/hold_reverse.rs`. Each count is read from the
+firmware's state after each block (`Seen`) and asserted non-zero; the numbers are those of
+`hold_matches_firmware_across_mosaic` (37 000 held blocks).
+
+| Path | Branch | `mosaic.rs` (app+0x58 poked) | Task 3 (`Seen` field: count) |
+|---|---|---|---|
+| B–D apply: `site_time` base = clock if Hold else hold_clock | FUN_8C049134 (`mosaic.rs:239`) | **no**: every apply runs with Hold off | `applies_held`: 3 (B, C, D applied held) |
+| step change: hold_clock refreshed only if `!hold` | `mosaic.rs:409` | yes [I] | `steps_held`: 183 |
+| `forced = 1` if Hold and `active_voices == 0` | `mosaic.rs:416` | not asserted | `forced_held`: 4 (a grain started held in a block that began with no voice: the held preset changes release every voice) |
+| sites 2 and 3: `(!r || hold)` | `mosaic.rs:440, 450` | yes [I] | `multi_site_held`: 277 |
+| `after(n)`: clock + 2·sp when held | `mosaic.rs:280` | yes [I] | `launches_held`: 277 |
+| target pass: speed-mode gain scaling only if `!hold` | `mosaic.rs:295` | yes [I] | `callback_held`: 33 996 blocks with the callback running held |
+| `set_direction_all(app+0x47D0 == 1)` | `mosaic.rs:502` | reverse = 1 **never** | Task 4 |
+| the trigger (FUN_080D6C96) refused by the frozen engine (`record_onset`) | `presets/control.rs`, `voice/engine.rs:398` | **no** | `settled_noise`: 8 700 noise blocks after the settle, the trigger time app+0x1F8 unchanged in every one (asserted); `unheld_triggers`: 6 (the same input does trigger when not held) |
+| load with Hold on (no clear-onsets, no release) | `layer.rs:179, 212` | no | `loads_held`: 4, and `status().hold` stays on (asserted) |
+| clock wrap with Hold on | `tick.rs:714` | no | `wraps_held`: 1 (`hold_across_the_clock_wrap_matches_firmware`) |
 
 Engine-only coverage: `grain_engine.rs::process_matches_firmware_over_modes` covers engine Hold
 0/1/2, with hold_until and hold_settle_until perturbed near the clock (mixing, fading, held).
@@ -378,14 +424,34 @@ Reverse is small enough to share a task with Hold.
 
 ## 7. Open questions
 
-1. Does the firmware read voice `hold_pos` (+0x1E0) or `hold_count` (+0x1E4) anywhere? The port
-   only writes them; a grep of the voice render for those offsets would settle it.
+1. Does the firmware read voice `hold_pos` (+0x1E0) or `hold_count` (+0x1E4) anywhere?
+   **Settled (Task 3): never read** [O]. Every instruction in the export with the displacement
+   0x1E0 or 0x1E4 (asm.tsv, all 112 749 lines, firmware and preset overlay):
+   - voice writes only: FUN_080B8C68 (the trigger) 0x080B8E52 / 0x080B8E56, FUN_080B93DC (the
+     render) 0x080B943A / 0x080B943E;
+   - engine+0x1E0 (`record_level`) and engine+0x1E4 (`hold_time`): FUN_080BA72C, FUN_080BB59A,
+     and the reads in FUN_8C04D266 / FUN_8C04F44A, whose base is the engine 0x08006450
+     (0x8C04F4B6 `P1 = R6` with R6 = 0x08006450);
+   - 0x8C052020 `R1 = 0x1E0` is a time constant added to a clock, not a field.
+
+   No voice address is formed another way: the 0x1E0 immediate in FUN_080BA72C (0x080BAA70) is
+   `engine + 0x1E0`. So the two fields are write-only state. The port keeps them: the voice
+   decoders and the voice tests compare them bit-exact as a check of the latch timing, and they
+   cost nothing.
 2. Engine `hold == 2`: handled by the process, but no writer was found. Unreachable?
+   **Settled: unreachable** [O]. The only store to the byte engine+0x1D8 is FUN_080BB59A's
+   (0x080BB5A8, `B[P1 + 0x1D8] = R1`, R1 = its argument). Its callers (xrefs, all direct calls,
+   no data references) pass only 0 or 1: FUN_080D7BE0 (0x080D7C0A with `R1 = 1`, 0x080D7C22 with
+   `R1 = 0`) and the user-slot load (0x080DD100, `R1 = 0`, twelve times). Other stores at +0x1D8
+   are to other objects: FUN_080B7F70 (a voice, the interval mode), FUN_11A027F0 / FUN_11A03D6A
+   (the audio object's dry gain). The engine process's `hold == 2` branch stays ported (it is
+   the firmware's and tested by the engine test's perturbations), but no input reaches it.
 3. FUN_080D5998, the switches' time source: assumed to be the sample clock. That matters only for
    the long-press thresholds, which are UI.
 4. Plugin policy when the host turns Hold on before the engage (block < 94) or the firmware drops
    it: `ControlState::hold` would say on while app+0x58 is 0. Re-apply after the engage, or
-   mirror the firmware and drop it?
+   mirror the firmware and drop it? **Engine side (Task 3)**: mirrors the firmware: dropped,
+   and `status().hold` reports off (§1.1). The plugin policy is Task 6's.
 5. Should the plugin's Copy/Save Preset action release Hold (FUN_080D999A) and should its bypass
    release Hold (FUN_080DC198)? Both are firmware behaviour, outside the engine today.
 6. The plugin's gesture thresholds (`HOLD_MS` = 800) differ from the firmware's footswitch (975 ms
@@ -395,3 +461,144 @@ Reverse is small enough to share a task with Hold.
 8. preset-mosaic.md calls app+0xBB5 `hold_off_on_load` and "a saved setting". It is the
    normal-mode-initialised flag (§0). The port's field could be renamed. Its behaviour (always 1
    after the first tick) is unchanged.
+
+## 8. The Hold LED draws from the shared random generator
+
+Found by Task 3's first parity run: with Hold engaged, the firmware's random generator drew
+once more than the port about 70 ms after the engage, with every engine field still equal.
+Tracing every call of the draw FUN_080F3B94 (`HOLD_TRACE` in `hold_reverse.rs`) gave the chain
+FUN_080E0BF0 (the timer callback) → FUN_080D77DC (the UI update) → FUN_080C7C3C (the UI's LED
+pass) → FUN_080C1A2A (an animation's step) → FUN_080C3C26 (its step handler) → FUN_080E2D58
+(`range(300, 600)`) → FUN_080F3B94 [O]. The generator is the one the grain engine and the presets
+use (re/findings/voice-trigger.md §1), so the Hold LED's blink changes every later random choice
+of the engine. It changes nothing else: the drawn value is an LED fade time.
+
+### 8.1 Where it runs
+
+- FUN_080E0BF0 (every 1 ms timer tick): the tempo clock with the mode tick, then, when the counter
+  0x08012148 is 0, FUN_080D77DC; then the counter += 1, back to 0 past 11 [O] (decomp; control-
+  tick.md §2.1). So the UI update runs on every 12th tick, after that tick's mode tick. The
+  counter is 0 at power-on; it is state, not derived from the clock (a moved clock keeps it).
+- FUN_080D77DC → FUN_080C7C3C(UI) runs the LED animations of the list 0x11800D98 (count byte
+  0x11B01C80) in two loops (decomp of FUN_080C7C3C, the block at 0x080C80C4–0x080C8296):
+  1. for each object: a pending start (byte +0x34) runs FUN_080C1A2A (initialise); a pending
+     stop (byte +0xED) sets byte +0xEC = 1 (not running) and clears +0xED; +0x40 = +0x44; the
+     handler enable byte +0x15 = 0; then, if running (+0xEC == 0) and +0x40 < 0x10, the object
+     with the greatest +0x38 (the clock of its start request) gets +0x15 = 1 (the newest
+     animation of that group), and an object with +0x40 ≥ 0x10 takes its step at once;
+  2. if any animation runs (the mask 0x118010B8/0x118010BC is non-zero), FUN_080C1A2A for each
+     running object (its step).
+  After the loops it sets the Hold LED's +0xF8 = UI+0x80 (FUN_080CA53A at 0x080C8388).
+
+### 8.2 The Hold LED's animation (object 0x8400417C)
+
+The UI constructor makes it mode 2 (FUN_080C3B28(·, 2): +0xF0 = 2) with 8 steps
+(FUN_080C178C(·, 8): +0x20 = 8). It is the only mode-2 object (the others of its class, at
+0x840032E8, 0x840033E4, 0x840036E8 and 0x84004278, are modes 0, 5, 6 and 6) [O].
+
+| Offset | Meaning | Type | Port (`HoldLed`) |
+|---|---|---|---|
+| +0x15 | step handler enabled (loop 1) | byte | taken as 1 while running (below) |
+| +0x18 | the current cycle's start clock | u32 | `cycle_start` |
+| +0x20 | steps per cycle (8) | i32 | `BLINK_STEPS` |
+| +0x24 | samples per step (period·48 / steps) | i32 | `BLINK_STEP` = 3360 |
+| +0x2C | the step reached | i32 | `step` |
+| +0x34 | start pending | byte | `start_pending` |
+| +0x40 / +0x44 | priority group (0xF: below 0x10) | i32 | — |
+| +0x48 | +0x44's value from the start (0xF) | i32 | — |
+| +0x4C | period, ms (0x230 = 560) | i32 | `BLINK_CYCLE` = 560·48 |
+| +0x50 | clock of the start request | u32 | `requested_at` |
+| +0x58 | cycle count (0x400: repeat forever) | i32 | always restarts |
+| +0xEC | not running | byte | `!running` |
+| +0xED | stop pending | byte | `stop_pending` |
+| +0xF0 | mode (2) | i32 | — |
+| +0xF8 | the preset variant last seen | i32 | `variant` |
+| 0x119037F0 | the variant light last shown (global) | i32 | `shown` |
+| UI 0x0800418C+0x80 | the preset variant the UI shows (A–D = 0–3) | i32 | `ui_variant` |
+
+Start and stop, from FUN_080C7830(UI, on) (the end of FUN_080D7BE0):
+- on: FUN_080C170E(obj, 0x230, 1.6, 0x400, 0xF): +0x34 = 1, +0x50 = clock, period 560 ms,
+  count 0x400, +0x48 = 0xF [O]. A start while running re-initialises at the next update.
+- off: FUN_080C1A18 → FUN_080C1856(obj, 1): +0xED = 1 [O].
+
+The step, FUN_080C1A2A(obj, clock) [O]:
+- initialise (+0x34 set): step length = period·48 / steps = 3360 samples; step = 0; cycle start
+  = the request's clock (+0x50), not the update's; +0x34 = 0; running (FUN_080C17AE(obj, 0)).
+  Loop 1 does this, so loop 2 then takes a step in the same update (with `since` small: no
+  handler).
+- running: `since = clock − cycle_start` wrapped once into 0..86 400 000 (FUN_080C00F6);
+  `n = since / 3360`. If `step < n`: the handler (when +0x15 is set), then `step = n`. Then if
+  `8 < step`: cycle count += 1 and, with the count 0x400, a restart: step = 0, cycle start =
+  the update's clock.
+
+The mode-2 handler, FUN_080C3C26 (reads the step before it is updated) [O]:
+- steps 0–7: one `range(300, 600)` (a light's fade time), then the light update (FUN_080CA7DA,
+  no draw); step 8: nothing;
+- then, if +0xF8 ≠ 0x119037F0: one more `range(300, 600)`, and 0x119037F0 = +0xF8;
+- the light FUN_080CA62E (no draw).
+
+So while Hold is on the generator advances once per 70 ms step (at the 12 ms update grid; none
+for the eighth step), plus once at the first step after a preset change of variant.
+
+UI+0x80 is written by the preset selection FUN_080DF6FC (`idx & 3`, 0x080DF796–0x080DF79E, on
+the Program Change) and the preset load FUN_080DCE78 (app+0x248, the loaded preset's variant;
+the same value for factory presets) through FUN_080C66D0 [O]. The port sets it in
+`MicrocosmEngine::select_preset` from the requested index.
+
+### 8.3 Port
+
+`HoldLed` (`control/hold.rs`) holds the fields above; `HoldControl::set` starts or stops it;
+`ControlClock::block` counts the ticks (`ui_ticks`, 0x08012148) and runs `HoldLed::ui_update`
+on the tick that finds the counter 0, after the tempo clock. `ui_update` does loop 1's start
+and stop in the firmware's order (a start and a stop pending together leave it stopped), then
+loop 2's step, then the variant copy.
+
+**Assumption** [I, tested]: the Hold LED is the newest animation of its priority group whenever
+it runs, so its handler is enabled. A newer animation of the group (most LED effects start with
++0x48 = 0xF) would disable the handler, and the draws, while it runs. The engine ports no other
+UI animation. In every tested path no other animation starts while held: Program Changes, every
+knob and the Time knob, rapid toggles, the clock wrap (`hold_reverse.rs`). The only other
+running animation of the group in the fixture, 0x840032E8 (started at clock 1008, 4 cycles,
+started by FUN_080C7728), is older. Not covered: any
+firmware path that starts an LED animation of the group while held, e.g. Reverse's LED
+(FUN_080C78D4 / FUN_080C787E, Task 4), the bypass, the preset save and the menus. A task that
+ports such a path while Hold can be on must model that animation's lifetime too, or prove it
+starts none.
+
+Decoder: `mc_diff::decode::decode_hold_led` (the object, 0x119037F0 and UI+0x80; asserts mode 2
+and 8 steps) and `decode_control_clock` (the counter).
+
+## 9. Proof (Task 3)
+
+`cargo test -p mc-diff --release --test hold_reverse`, all from the `mosaic-a` snapshot, every
+block bit-exact on: the output words, the grain engine's random generator, every grain-engine
+field (`grain_engine_field_bits`), the Hold LED's state, the UI-update counter, and app+0x58
+against `status().hold`:
+- `hold_matches_firmware_across_mosaic`: 8X, Activity full; 1200 blocks, CC 48 = 127 with voices
+  playing, 10 s held with noise bursts (past the 0x60000 stop), release, 1200 blocks, engage,
+  PC 21, 22, 23, 20 while held (1600 blocks each), release. The record buffer is compared at
+  the phase ends. The release's first block has the record level at full. §3 lists the branch
+  counts.
+- `hold_across_the_clock_wrap_matches_firmware`: the fixture's clock moved to 1.5 s before the
+  wrap (same phase in the 1 ms grid; every module decoded after the move), Hold engaged 1.3 s
+  before the wrap, held 6 s through it: the record deadline wraps below the clock, and the wrap
+  keeps the onsets and launchers.
+- `hold_toggled_rapidly_matches_firmware`: 6000 blocks, Hold toggled every 5–40 blocks.
+- `hold_with_knob_moves_matches_firmware`: held, every knob (CC 6, 7, 8, 9, 11, 12) and the Time
+  knob moved every 250 blocks.
+- `hold_setter_matches_firmware`: FUN_080D7BE0 by `Machine::call`, `on`, engaged (app+0x66C)
+  and the prior state in {0, 1}, at 10 clocks around the wrap (80 calls): app+0x58, the return
+  value, the Hold LED and every grain-engine field.
+- `ui_counter_phase_matches_a_cold_boot`: the counter 0x08012148 is `(clock / 48 + 1) mod 12`
+  after a block both in the firmware (fixture) and in `MicrocosmEngine::new()` over 3000
+  blocks, so a port booted cold blinks on the firmware's grid.
+
+No tolerance. `mc-dsp` behaviour (`engine_behaviour.rs`):
+- `hold_for_a_minute_stays_frozen_and_bounded` (Review Focus 1): after the 0x60000 stop the
+  record buffer and the record level never change again; the level stays at 0.0221 of full
+  ((1 − 1e-5)^381 216, §1.4), not 0: the fade never reaches 0 before the stop, which only ends
+  the writes. The output RMS over 50–60 s of silence is −22 dBFS; the output is finite and within
+  ±1.
+- `hold_toggle_storm_stays_bounded` (Review Focus 3): toggled every 10 ms for 10 s, peak 0.77
+  (below the clamp 0.966), `status().hold` equal to the last value every block.
+

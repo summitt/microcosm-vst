@@ -176,7 +176,7 @@ impl ProgramLayer {
         self.select(self.requested, c, m.engine);
         self.pending = NO_CHANGE;
         self.change_pending = false;
-        if !c.hold {
+        if !c.hold.on {
             m.engine.request_clear_onsets();
         }
         m.engine.set_fade(false, ENGINE_FADE_IN);
@@ -209,8 +209,9 @@ impl ProgramLayer {
         self.chain_filters_reset = true;
         self.loaded = idx;
         if idx < u32::from(FACTORY_COUNT) {
-            if self.hold_off_on_load && !c.hold {
-                e.set_hold(false, c.clock.sample_clock);
+            if self.hold_off_on_load && !c.hold.on {
+                // FUN_080D7BE0(app, 0): the engine's Hold off and the LED's stop.
+                c.hold.release(e, c.clock.sample_clock);
             }
             self.selected = idx as u8;
             self.apply_pending = true;
@@ -246,7 +247,7 @@ impl ProgramLayer {
                 engine: &mut *m.engine,
                 clock: &*c.clock,
                 governor: &mut *c.governor,
-                hold: c.hold,
+                hold: c.hold.on,
                 looper: &c.looper,
                 knobs: &*m.knobs,
                 gains: &*m.gains,
@@ -272,7 +273,7 @@ impl ProgramLayer {
                     engine: &mut *m.engine,
                     clock: &*c.clock,
                     governor: &mut *c.governor,
-                    hold: c.hold,
+                    hold: c.hold.on,
                     looper: &c.looper,
                     knobs: &*m.knobs,
                     gains: &*m.gains,

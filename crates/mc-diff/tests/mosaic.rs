@@ -449,6 +449,8 @@ impl Run {
             &mut self.engine,
             &mut gains,
         );
+        // The selection's UI variant (MicrocosmEngine::select_preset does the same).
+        self.clock.hold.led.show_preset(self.layer.requested);
         let at = format!("{} (request {preset})", self.at());
         let fw_gains = decode_gains(&self.m.read_bytes(AUDIO_OBJ, GAINS_LEN));
         assert_same("gains", &at, &gains, &fw_gains);
@@ -571,7 +573,7 @@ impl Run {
             if !self.seen.attacks.contains(&a) {
                 self.seen.attacks.push(a);
             }
-            self.seen.held += usize::from(self.clock.hold);
+            self.seen.held += usize::from(self.clock.hold.on);
         } else {
             let mut t = self.idle.lend(&mut self.engine);
             self.clock.block(&mut t, &mut self.layer);
@@ -593,7 +595,7 @@ impl Run {
     /// paths only.
     fn set_hold(&mut self, on: bool) {
         self.m.write_bytes(APP + 0x58, &[u8::from(on)]);
-        self.clock.hold = on;
+        self.clock.hold.on = on;
     }
 
     /// Blocks until `preset` has been applied, then `after` more; Hold is on during the
