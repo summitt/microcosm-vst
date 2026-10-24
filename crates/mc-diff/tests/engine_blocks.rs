@@ -11,17 +11,23 @@
 //! Both feed the Rust engine through `Engine::process_block` (f32 in and out: a codec word `w`
 //! is `w / 2^23`), with the DAW's left channel on the firmware's second codec word.
 //!
-//! Debugging aid: `ENGINE_DEEP=<n>` compares the modules' state after every block from the
-//! `n`-th block the test runs on (slow) and names the first module that differs.
+//! Debugging aid: `ENGINE_DEEP=<n>` compares, after every block from the `n`-th block the test
+//! runs on (slow), the state of: the gains, the three band filters, the envelope follower, the
+//! resonant filter, the global pitch modulation (not its line), every grain-engine field (not
+//! the record buffer or the delay lines), the control clock, the preset control state, the
+//! program layer's fields, the MOSAIC state, the input stage (FIR states) and the reverb (with
+//! its lines); it names the first that differs. Not compared: the knob targets and the
+//! engine-level fields of `MicrocosmEngine` (routing, relay, sample counter).
 
 use bfin_emu::audio::{self, FRAMES};
 use bfin_emu::{midi, Machine};
 use mc_diff::decode::{
     decode_band_filter, decode_control_clock, decode_engine, decode_engine_globals,
-    decode_envelope_follower, decode_gains, decode_grain_engine_into, decode_pitch_mod,
-    decode_program_layer, decode_resonant_filter, grain_engine_field_bits, AUDIO_OBJ,
-    BAND_FILTER_LEN, ENGINE, ENGINE_LEN, GAINS_LEN, PITCH_MOD_DELAY_LEN, PITCH_MOD_LEN,
-    RESONANT_FILTER_LEN, RNG_STATE, RNG_STATE_LEN,
+    decode_envelope_follower, decode_gains, decode_grain_engine_into, decode_input_stage,
+    decode_pitch_mod, decode_program_layer, decode_resonant_filter, decode_reverb,
+    grain_engine_field_bits, AUDIO_OBJ, BAND_FILTER_LEN, ENGINE, ENGINE_LEN, GAINS_LEN,
+    PITCH_MOD_DELAY_LEN, PITCH_MOD_LEN, RESONANT_FILTER_LEN, REVERB_LINES_LEN, RNG_STATE,
+    RNG_STATE_LEN,
 };
 use mc_diff::{elf, mosaic_a, noise_block};
 use mc_dsp::chain::input::{f32_to_word, word_to_f32};
@@ -38,6 +44,10 @@ const CTX: BlockContext = BlockContext {
 /// The looper module (its output block at +0x80 / +0xC0 must stay silent: the looper is not
 /// ported, and stopped it outputs nothing).
 const LOOPER: u32 = 0x0800_C480;
+
+/// The input FIR states (both channels) and the reverb's last all-pass words.
+const INPUT_FIR_STATES: u32 = 0x1190_2DC8;
+const ALLPASS_BACK: u32 = 0x1190_32B4;
 
 /// Blocks [`run_block`] has run in this process (for `ENGINE_DEEP`).
 static BLOCKS_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -154,7 +164,7 @@ fn run_block(
 
 /// Every module's state against the firmware's, naming the first that differs.
 #[track_caller]
-fn check_modules(m: &Machine, e: &MicrocosmEngine, at: &str) {
+fn check_modules(m: &Machine, e: &mut MicrocosmEngine, at: &str) {
     let obj = m.read_bytes(AUDIO_OBJ, GAINS_LEN);
     let same = |what: &str, a: String, b: String| {
         if a != b {
@@ -231,7 +241,75 @@ fn check_modules(m: &Machine, e: &MicrocosmEngine, at: &str) {
         format!("{:?}", e.layer.control),
         format!("{:?}", fl.control),
     );
-    let _ = fl.mosaic_mut();
+    let l = &e.layer;
+    same(
+        "program layer",
+        format!(
+            "{:?}",
+            (
+                l.loaded,
+                l.selected,
+                l.apply_pending,
+                l.callback,
+                l.change_pending,
+                l.pending,
+                l.requested,
+                l.request_time,
+                l.reload,
+                l.enabled,
+                l.hold_off_on_load
+            )
+        ),
+        format!(
+            "{:?}",
+            (
+                fl.loaded,
+                fl.selected,
+                fl.apply_pending,
+                fl.callback,
+                fl.change_pending,
+                fl.pending,
+                fl.requested,
+                fl.request_time,
+                fl.reload,
+                fl.enabled,
+                fl.hold_off_on_load
+            )
+        ),
+    );
+    let rust_mosaic = format!("{:?}", e.layer.mosaic_mut());
+    same(
+        "MOSAIC state",
+        rust_mosaic,
+        format!("{:?}", fl.mosaic_mut()),
+    );
+    same(
+        "input stage",
+        format!("{:?}", e.input),
+        format!(
+            "{:?}",
+            decode_input_stage(&m.read_bytes(INPUT_FIR_STATES, 0x140), &obj)
+        ),
+    );
+    let lines = m.read_bytes(m.read_u32(AUDIO_OBJ + 0x1118), REVERB_LINES_LEN);
+    let fr = decode_reverb(&obj, &lines, &m.read_bytes(ALLPASS_BACK, 8));
+    if *e.reverb != fr {
+        let r = &e.reverb;
+        let part = if r.tank != fr.tank {
+            "tank"
+        } else if r.pitch_mod != fr.pitch_mod {
+            "pitch modulation"
+        } else if r.filters != fr.filters {
+            "filters"
+        } else if r.diffusers != fr.diffusers {
+            "diffusers"
+        } else if r.allpasses != fr.allpasses {
+            "all-passes"
+        } else {
+            "fades or flags"
+        };
+        panic!("{at}: reverb differs ({part})");
+    }
 }
 
 #[test]
@@ -382,5 +460,8 @@ fn engine_cold_start_matches_mc_ref() {
         voiced_blocks += usize::from(e.grain.active_voices() > 0);
     }
     eprintln!("signal: {wet_blocks} blocks with effect output, {voiced_blocks} with voices");
-    assert!(wet_blocks > 10_000 && voiced_blocks > 5000, "{wet_blocks} / {voiced_blocks}");
+    assert!(
+        wet_blocks > 10_000 && voiced_blocks > 5000,
+        "{wet_blocks} / {voiced_blocks}"
+    );
 }

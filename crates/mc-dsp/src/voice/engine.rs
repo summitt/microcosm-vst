@@ -674,7 +674,9 @@ impl GrainEngine {
     fn render_voices(&mut self, clock: u32) {
         let tempo = self.tempo_table();
         let mut i = 0;
-        while i < self.render_count {
+        // The firmware loops to `render_count` unchecked; the process sets it to 12 first, and
+        // the bound keeps a restored count above 12 from indexing past the voices.
+        while i < self.render_count.min(VOICES as i32) {
             self.current_voice = i;
             let k = i as usize;
             let v = &self.voices[k];
@@ -706,7 +708,7 @@ impl GrainEngine {
         self.out_l = [0; BLOCK];
         self.out_r = [0; BLOCK];
         let mut i = 0;
-        while i < self.render_count {
+        while i < self.render_count.min(VOICES as i32) {
             let v = &mut self.voices[i as usize];
             if v.gain_now != v.gain_level {
                 self.voice_gain_step = abs_sat(sub_sat(v.gain_level, v.gain_now)) >> 4;
@@ -792,6 +794,10 @@ mod tests {
         e.process(&[0; BLOCK], &[0; BLOCK], 64, &mut l, &mut r);
         e.length_voice = 99;
         e.reset_defaults(80);
+        // The render and the sum, entered directly with a restored count above 12.
+        e.render_count = 13;
+        e.render_voices(96);
+        e.sum_voices();
     }
 
     #[test]

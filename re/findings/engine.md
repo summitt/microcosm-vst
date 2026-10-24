@@ -89,6 +89,16 @@ carry the mono path (the pedal is mono-in). `f32_to_word` (round to nearest, sat
 full scale. The output words never exceed the 24-bit range here: they are clamped to ±obj+0xD0
 (0x7B876B) by the main process.
 
+### 1.3 The silence floor
+
+After loud input and about 20 s of silence the output settles on a constant: with Mix fully wet,
+about 125 codec LSBs (-96.5 dBFS) of DC, peak equal to mean (`silence_after_noise_decays`).
+It is the reverb loop and the resonant filter resting on non-zero fixed points of the
+truncating 1.31 one-poles (`mul_fr_t` floors): the reverb's tank holds a few LSBs (46 in 1.31
+word units), its band filters' states a few tens, the resonant filter's four poles about 90-99,
+and the wet gain's `(x << 1) · wet` doubles that. Bit-exact with the firmware, so the pedal
+does the same; no hum, and below Review Focus 4's -80 dBFS.
+
 ## 2. State the main process keeps besides its modules
 
 | Port | Firmware | Power-on | Note |
@@ -212,8 +222,11 @@ sync (engine+0x5E74, 0 in MOSAIC) and tap history (0x11901450) are not modelled.
 fades, the release, the control-state reset, its descriptor's step count) and registers no
 callback: the grain engine gets no launches and falls silent. A user slot (44–59) in the
 firmware loads a preset stored on the SD card (not modelled: no card in the emulator); the
-port's load registers no callback either (`select` clears it), so the shared chain runs with
-the grain engine silent, as for an unported factory preset.
+port's load registers no callback either (`select` clears it, and clears a factory apply still
+deferred by a load in a subdivision change's mode ticks), so the shared chain runs with the
+grain engine silent, as for an unported factory preset. The wet chain's input is the grain
+engine's output, so with the engine silent the wet path carries only the tails of what played
+before; the dry path is unchanged.
 
 ## 5. Not modelled (and why it is safe here)
 
@@ -235,6 +248,11 @@ the grain engine silent, as for an unported factory preset.
   Bright Room) differ from the firmware's power-on (1.0, 0, request 2); they apply as changes in
   the first block. The parity tests pass the firmware's values.
 - Input mode 0 (mono) ignores the DAW's right input.
+- **Polarity.** The firmware negates its input and not its output (audio-io.md), so the dry path
+  is inverted: `out = -FIR(in) · dry + wet`. Faithful, but the pedal's analog stages probably
+  compensate; mixed with the dry track (a parallel bus, the host's dry/wet) the dry parts
+  cancel. A negation at the plugin boundary (both directions, or the output only) would not
+  touch the bit-exact core: a Task 16 decision.
 
 ## 7. Proof
 
@@ -244,8 +262,10 @@ the grain engine silent, as for an unported factory preset.
   3000 blocks of noise (bursts of 300 blocks with 300-block gaps), the knobs CC 6, 7, 8, 9, 11,
   12 set to seeded values every 500 blocks (MIDI on the firmware, `v / 127` in `ControlState`):
   every output word bit-exact, the looper's output silent; with `ENGINE_DEEP=0` also every
-  module's state after every block (gains, the three band filters, envelope, resonant filter,
-  pitch modulation, every grain-engine field, control clock, preset control state). Coverage:
+  module state after every block (gains, the three band filters, envelope, resonant filter,
+  pitch modulation, every grain-engine field, control clock, preset control state, program
+  layer fields, MOSAIC state, input FIR states, reverb with its lines; not the knob targets,
+  the record buffer or the engine-level routing/relay/counter). Coverage:
   over 1000 blocks with effect output and with voices playing.
 - `engine_cold_start_matches_mc_ref`: `MicrocosmEngine::new()` against `boot::boot` (93 blocks,
   both silent), the engage (CC 102), Mix 80, Activity 64, Repeats 70, Space 50, Filter 100 on
@@ -260,10 +280,15 @@ module after the first tick and after blocks 1, 20-22, 30-31, 92-95, 200, 1000, 
 record buffer was the only state that differed: the engine's input filter) and case 3's LFO.
 
 `cargo test -p mc-dsp --release --test engine_behaviour -- --include-ignored`:
-`preset_switch_storm_stays_bounded` (a switch every 100 ms for 10 s over all 60 presets:
-finite, |x| ≤ 1.0, voices within the budget, 30 loads), `silence_after_noise_decays` (5 s of
-noise into a wet MOSAIC A with Space 0.6, then 30 s of silence: the next second peaks at
--96.5 dBFS), `renders_ten_times_realtime` (12 voices playing in every block: 10 s in about
-0.21 s on an M-series Mac, release), `unported_presets_silence_the_grain_engine` (presets 0,
-19, 24, 44, 59 after MOSAIC A: loaded, no program, no grain, the chain audible),
-`reports_dry_latency_and_looper_status`.
+`preset_switch_storm_stays_bounded` (8X, Activity and Repeats full; a switch every 100 ms for
+10 s, each second seven onto one MOSAIC variant, then three random over all 60: finite, peak
+0.84 with nothing at the output clamp and no saturated effect sample, voices within the
+budget, up to 5 voices, 15 switches landing while 3+ played, 19 loads),
+`silence_after_noise_decays` (wet only: 5 s of noise into MOSAIC A with Space 0.6, then 31 s
+of silence: a tail (-21 dBFS in the first second), MOSAIC's replays until about 16 s, below
+-80 dBFS from 17 s on and constant DC, §1.3), `renders_ten_times_realtime` (12 voices playing
+in every block: 10 s in about 0.21 s on an M-series Mac, release),
+`unported_presets_silence_the_grain_engine` (wet only; presets 0, 19, 24, 44, 59 after MOSAIC
+A: loaded, no program, no grain, the effect path open and the pitch modulation running),
+`user_slot_after_a_deferred_apply_runs_no_program` (MOSAIC B's load lands in a subdivision
+change, then preset 44: no program runs after it loads), `reports_dry_latency_and_looper_status`.

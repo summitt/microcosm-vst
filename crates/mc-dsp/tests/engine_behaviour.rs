@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use mc_dsp::{
-    Actions, BlockContext, ControlState, Engine, MicrocosmEngine, PresetId, BLOCK, PRESET_COUNT,
+    Actions, BlockContext, ControlState, Engine, MicrocosmEngine, PresetId, Subdivision, BLOCK,
+    PRESET_COUNT,
 };
 
 const CTX: BlockContext = BlockContext {
@@ -66,22 +67,43 @@ fn booted(c: &ControlState) -> MicrocosmEngine {
     e
 }
 
+/// The output clamp of the main process (±obj+0xD0 = 0x7B876B of 2^23).
+const CLAMP: f32 = 0x7B_876B as f32 / 8_388_608.0;
+
+/// Wet only (Mix fully clockwise: the dry gain is 0), so only the effect path is heard.
+fn wet_only() -> ControlState {
+    ControlState {
+        mix: 1.0,
+        ..wet_controls()
+    }
+}
+
 #[test]
 fn preset_switch_storm_stays_bounded() {
-    let mut c = wet_controls();
+    // 8X: a step every 62.5 ms, so MOSAIC builds up voices between the switches.
+    let mut c = ControlState {
+        activity: 1.0,
+        repeats: 1.0,
+        subdivision: Subdivision::Octuple,
+        ..wet_controls()
+    };
     let mut e = booted(&c);
     let mut noise = Noise(0x5707_3E5E);
     let mut pick = Noise(0x0009_E5E7);
     let blocks_per_switch = RATE / 10 / BLOCK;
-    let mut peak = 0.0f32;
-    let mut most_voices = 0;
+    let (mut peak, mut clamped, mut saturated) = (0.0f32, 0, 0);
+    let (mut most_voices, mut busy_switches) = (0, 0);
     let (mut loads, mut loaded) = (0, e.layer.loaded);
+    // A switch every 100 ms for 10 s. Each second starts with seven switches that all land on
+    // one MOSAIC variant (the same preset: no change), so voices build up, then three switches
+    // to random presets, which come while they play.
     for k in 0..100 {
-        let p = ((pick.next(1.0) + 1.0) * 0.5 * f32::from(PRESET_COUNT)) as u8;
-        c.preset = PresetId(p.min(PRESET_COUNT - 1));
-        // Every fourth switch lands on MOSAIC, so voices are running when the next one comes.
-        if k % 4 == 0 {
-            c.preset = PresetId(20 + (k / 4 % 4) as u8);
+        if k % 10 < 7 {
+            c.preset = PresetId(20 + (k / 10 % 4) as u8);
+        } else {
+            let p = ((pick.next(1.0) + 1.0) * 0.5 * f32::from(PRESET_COUNT)) as u8;
+            c.preset = PresetId(p.min(PRESET_COUNT - 1));
+            busy_switches += usize::from(e.grain.count_active() >= 3);
         }
         run(
             &mut e,
@@ -92,7 +114,16 @@ fn preset_switch_storm_stays_bounded() {
                 for &x in io.iter().flatten() {
                     assert!(x.is_finite(), "switch {k}: non-finite output");
                     peak = peak.max(x.abs());
+                    clamped += usize::from(x.abs() >= CLAMP);
                 }
+                // The effect signal before the wet gain and the output clamp.
+                saturated += e
+                    .grain
+                    .out_l
+                    .iter()
+                    .chain(&e.grain.out_r)
+                    .filter(|&&x| x == i32::MAX || x == i32::MIN)
+                    .count();
                 most_voices = most_voices.max(e.grain.count_active());
                 assert!(
                     e.grain.count_active() <= e.grain.voice_budget.max(1),
@@ -107,12 +138,20 @@ fn preset_switch_storm_stays_bounded() {
             },
         );
     }
-    eprintln!("peak {peak}, most active voices {most_voices}, {loads} preset loads");
-    assert!(peak <= 1.0, "peak {peak}");
-    assert!(most_voices > 0, "no voice ever ran");
+    eprintln!(
+        "peak {peak}, {clamped} samples at the clamp, {saturated} saturated effect samples, most \
+         active voices {most_voices}, {busy_switches} switches with 3+ voices, {loads} loads"
+    );
+    assert!(peak < 0.9, "peak {peak} (the clamp is {CLAMP})");
+    assert_eq!((clamped, saturated), (0, 0), "the signal ran into a limit");
+    assert!(most_voices >= 4, "at most {most_voices} voices");
+    assert!(
+        busy_switches >= 3,
+        "{busy_switches} switches came while 3+ voices played"
+    );
     // A request while a change is pending only replaces its target, so the loads come about
     // every 250 ms (the load waits 12 000 samples), not every switch.
-    assert!(loads >= 20, "{loads} loads");
+    assert!(loads >= 15, "{loads} loads");
 }
 
 /// dBFS of a level (1.0 = full scale).
@@ -120,9 +159,37 @@ fn dbfs(x: f64) -> f64 {
     20.0 * x.max(1e-30).log10()
 }
 
+/// Peak and RMS (dBFS) and the mean (codec LSBs) of one output channel's window.
+#[derive(Debug, Default)]
+struct Window {
+    peak: f64,
+    sq: f64,
+    sum: f64,
+    n: usize,
+}
+
+impl Window {
+    fn add(&mut self, x: f32) {
+        let x = f64::from(x);
+        self.peak = self.peak.max(x.abs());
+        self.sq += x * x;
+        self.sum += x;
+        self.n += 1;
+    }
+
+    fn rms_db(&self) -> f64 {
+        dbfs((self.sq / self.n as f64).sqrt())
+    }
+
+    fn mean_lsb(&self) -> f64 {
+        self.sum / self.n as f64 * 8_388_608.0
+    }
+}
+
 #[test]
 fn silence_after_noise_decays() {
-    let c = wet_controls();
+    // Wet only: everything heard comes through the effect (grains, reverb, filter).
+    let c = wet_only();
     let mut e = booted(&c);
     let mut noise = Noise(0x000D_ECA7);
     let mut loud = 0.0f64;
@@ -138,36 +205,61 @@ fn silence_after_noise_decays() {
         },
     );
     assert!(dbfs(loud) > -20.0, "the effect is not running: peak {loud}");
-    // 30 s of silence; then one more second, which must stay below -80 dBFS throughout.
-    let mut late_peak = 0.0f64;
-    let mut late_sq = 0.0f64;
-    let mut n = 0usize;
-    let blocks = 31 * RATE / BLOCK;
-    let late = 30 * RATE / BLOCK;
+    // 31 s of silence in 1 s windows (left channel).
+    let mut windows: Vec<Window> = (0..31).map(|_| Window::default()).collect();
+    let per_window = RATE / BLOCK;
     let mut b = 0;
     run(
         &mut e,
         &c,
-        blocks,
+        31 * per_window,
         |_| 0.0,
         |_, io| {
-            if b >= late {
-                for &x in io.iter().flatten() {
-                    late_peak = late_peak.max(f64::from(x.abs()));
-                    late_sq += f64::from(x).powi(2);
-                    n += 1;
-                }
+            for f in io {
+                windows[b / per_window].add(f[0]);
             }
             b += 1;
         },
     );
-    let rms = (late_sq / n as f64).sqrt();
+    let w = &windows;
     eprintln!(
-        "30 s after the input: peak {:.1} dBFS, rms {:.1} dBFS",
-        dbfs(late_peak),
-        dbfs(rms)
+        "after the input: rms {:.1} / {:.1} / {:.1} / {:.1} dBFS at 0 / 5 / 15 / 30 s; last \
+         second peak {:.1} dBFS, mean {:.2} LSB",
+        w[0].rms_db(),
+        w[5].rms_db(),
+        w[15].rms_db(),
+        w[30].rms_db(),
+        dbfs(w[30].peak),
+        w[30].mean_lsb()
     );
-    assert!(dbfs(late_peak) < -80.0, "peak {:.1} dBFS", dbfs(late_peak));
+    let levels: Vec<f64> = w.iter().map(|x| x.rms_db().round()).collect();
+    eprintln!("rms per second: {levels:?}");
+    assert!(w[0].rms_db() > -60.0, "no tail: {:.1} dBFS", w[0].rms_db());
+    // MOSAIC replays the recorded noise for a while, so the level is not monotone; it must end
+    // by 25 s and not come back.
+    let quiet_from = (0..31)
+        .find(|&k| w[k..].iter().all(|x| dbfs(x.peak) < -80.0))
+        .unwrap_or(31);
+    assert!(
+        quiet_from <= 25,
+        "still above -80 dBFS at second {}",
+        quiet_from - 1
+    );
+    // What remains is a constant (DC, re/findings/engine.md §1.3), not a limit-cycle hum: in
+    // each of the last 5 seconds the peak is the mean (within 1 LSB).
+    for (k, x) in w.iter().enumerate().skip(26) {
+        let peak_lsb = x.peak * 8_388_608.0;
+        assert!(
+            (peak_lsb - x.mean_lsb().abs()).abs() <= 1.0,
+            "second {k}: peak {peak_lsb:.1} LSB, mean {:.1} LSB",
+            x.mean_lsb()
+        );
+    }
+    assert!(
+        dbfs(w[30].peak) < -80.0,
+        "peak {:.1} dBFS",
+        dbfs(w[30].peak)
+    );
 }
 
 /// Copies a playing voice into every free slot (keeping each slot's index), so all 12 voices
@@ -227,7 +319,10 @@ fn renders_ten_times_realtime() {
          average",
         voice_blocks as f64 / blocks as f64
     );
-    assert!(full > blocks * 9 / 10, "{full} of {blocks} blocks with 12 voices");
+    assert!(
+        full > blocks * 9 / 10,
+        "{full} of {blocks} blocks with 12 voices"
+    );
     assert!(secs < 1.0, "{secs:.3} s");
 }
 
@@ -236,27 +331,103 @@ fn renders_ten_times_realtime() {
 #[test]
 fn unported_presets_silence_the_grain_engine() {
     for preset in [0u8, 19, 24, 44, 59] {
-        let mut c = wet_controls();
+        // Wet only: the output after the change is the shared effect chain alone.
+        let mut c = wet_only();
         let mut e = booted(&c);
         let mut noise = Noise(0x0DD + u64::from(preset));
         let mut voiced = 0;
-        run(&mut e, &c, 3 * RATE / BLOCK, |_| noise.next(0.9), |e, _| {
-            voiced += usize::from(e.grain.count_active() > 0)
-        });
+        run(
+            &mut e,
+            &c,
+            3 * RATE / BLOCK,
+            |_| noise.next(0.9),
+            |e, _| voiced += usize::from(e.grain.count_active() > 0),
+        );
         assert!(voiced > 0, "MOSAIC A never played");
         c.preset = PresetId(preset);
         // The change: 250 ms, the fades, the 400 ms release.
         run(&mut e, &c, RATE / BLOCK, |_| noise.next(0.9), |_, _| {});
-        let (mut grains, mut out) = (0, 0.0f32);
-        run(&mut e, &c, 3 * RATE / BLOCK, |_| noise.next(0.9), |e, io| {
-            grains += e.grain.count_active();
-            out = io.iter().flatten().fold(out, |m, x| m.max(x.abs()));
-        });
-        assert_eq!(e.layer.loaded, u32::from(preset), "preset {preset} not loaded");
-        assert_eq!(e.layer.callback, None, "preset {preset}: a program still runs");
+        let (mut grains, mut late, mut b) = (0, 0.0f32, 0);
+        let phase = e.pitch_mod.phase;
+        run(
+            &mut e,
+            &c,
+            3 * RATE / BLOCK,
+            |_| noise.next(0.9),
+            |e, io| {
+                grains += e.grain.count_active();
+                if b >= 2 * RATE / BLOCK {
+                    late = io.iter().flatten().fold(late, |m, x| m.max(x.abs()));
+                }
+                b += 1;
+            },
+        );
+        assert_eq!(
+            e.layer.loaded,
+            u32::from(preset),
+            "preset {preset} not loaded"
+        );
+        assert_eq!(
+            e.layer.callback, None,
+            "preset {preset}: a program still runs"
+        );
         assert_eq!(grains, 0, "preset {preset}: grains played");
-        assert!(out > 0.01, "preset {preset}: the chain is silent ({out})");
+        // The shared chain is open and running: the change's fades are back at unity and the
+        // global pitch modulation keeps moving. Its input is the grain engine's output, so with
+        // the engine silent the wet path carries only the tails (re/findings/engine.md §4):
+        // wet only, the last second stays below -40 dBFS.
+        let g = &e.gains;
+        assert_eq!(
+            (g.engine_in.value, g.engine_out.value, g.fx_out.value),
+            (i32::MAX, i32::MAX, i32::MAX),
+            "preset {preset}: the effect path is not open"
+        );
+        assert_ne!(
+            e.pitch_mod.phase, phase,
+            "preset {preset}: the pitch mod stopped"
+        );
+        assert!(
+            late < 0.01,
+            "preset {preset}: the wet path is not silent ({late})"
+        );
     }
+}
+
+/// A user-slot request that comes while a factory preset's apply is still deferred (its load
+/// landed in a subdivision change's mode ticks, which run no case 2) must not let that
+/// program's apply run after the user slot has loaded.
+#[test]
+fn user_slot_after_a_deferred_apply_runs_no_program() {
+    let mut c = wet_controls();
+    let mut e = booted(&c);
+    let subs = [Subdivision::Quarter, Subdivision::Half];
+    c.preset = PresetId(21);
+    let mut deferred = false;
+    for b in 0..2 * RATE / BLOCK {
+        // Change the subdivision every block, so the load lands in a subdivision change.
+        c.subdivision = subs[b % 2];
+        let mut io = [[0.0; 2]; BLOCK];
+        e.process_block(&mut io, &CTX, &c, Actions::empty());
+        if e.layer.loaded == 21 && e.layer.apply_pending {
+            deferred = true;
+            break;
+        }
+    }
+    assert!(deferred, "the MOSAIC B load never left its apply deferred");
+    c.preset = PresetId(44);
+    let mut user_loaded = false;
+    for _ in 0..2 * RATE / BLOCK {
+        let mut io = [[0.0; 2]; BLOCK];
+        e.process_block(&mut io, &CTX, &c, Actions::empty());
+        user_loaded |= e.layer.loaded == 44;
+        if user_loaded {
+            assert_eq!(
+                e.layer.callback, None,
+                "a program runs after the user slot loaded"
+            );
+        }
+    }
+    assert!(user_loaded, "the user slot never loaded");
 }
 
 #[test]

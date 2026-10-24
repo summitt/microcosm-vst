@@ -218,8 +218,10 @@ impl ProgramLayer {
         } else {
             // A user preset: the firmware loads the stored preset's effect from the SD card
             // (not modelled). The port runs no program for it, so the shared chain plays with
-            // the grain engine silent (the previous program's callback must not stay live).
+            // the grain engine silent: neither the previous program's callback nor a factory
+            // apply still deferred (a load in a subdivision change's mode ticks) may run.
             self.callback = None;
+            self.apply_pending = false;
         }
     }
 
