@@ -1399,6 +1399,61 @@ pub fn decode_mosaic(read: impl Fn(u32, usize) -> Vec<u8>) -> MosaicState {
     }
 }
 
+/// Every [`MosaicState`] field as `(name, bit pattern)`, in declaration order: floats by
+/// `to_bits`, so NaN payloads and signed zeros compare exactly (a Debug string prints every
+/// NaN alike).
+pub fn mosaic_state_field_bits(s: &MosaicState) -> Vec<(String, u64)> {
+    // Destructured, so a new field fails to compile until it is listed here.
+    let MosaicState {
+        sites,
+        repeats_n,
+        recency,
+        window_ms,
+        window,
+        site_time,
+        free,
+        level,
+        level_applied,
+        attack,
+        step,
+        step_applied,
+        delay_ticks,
+        target_ticks,
+        meter,
+        cutoff,
+        gain_target,
+        gain,
+        near_count,
+    } = s;
+    let f = |x: &f32| u64::from(x.to_bits());
+    let i = |x: &i32| u64::from(*x as u32);
+    let mut out: Vec<(String, u64)> = vec![
+        ("sites".into(), i(sites)),
+        ("repeats_n".into(), u64::from(*repeats_n)),
+        ("recency".into(), f(recency)),
+        ("window_ms".into(), f(window_ms)),
+        ("window".into(), f(window)),
+        ("site_time[0]".into(), u64::from(site_time[0])),
+        ("site_time[1]".into(), u64::from(site_time[1])),
+        ("free".into(), i(free)),
+        ("level".into(), f(level)),
+        ("level_applied".into(), f(level_applied)),
+        ("attack".into(), f(attack)),
+        ("step".into(), i(step)),
+        ("step_applied".into(), i(step_applied)),
+        ("delay_ticks".into(), i(delay_ticks)),
+        ("target_ticks".into(), i(target_ticks)),
+        ("meter".into(), f(meter)),
+    ];
+    for k in 0..cutoff.len() {
+        out.push((format!("cutoff[{k}]"), f(&cutoff[k])));
+        out.push((format!("gain_target[{k}]"), f(&gain_target[k])));
+        out.push((format!("gain[{k}]"), f(&gain[k])));
+    }
+    out.push(("near_count".into(), u64::from(*near_count)));
+    out
+}
+
 /// The preset whose per-tick callback is at `ptr` (one of [`MOSAIC_CALLBACKS`]); `None` for
 /// none. Panics on another preset's callback (not ported).
 pub fn decode_callback(ptr: u32) -> Option<PresetId> {

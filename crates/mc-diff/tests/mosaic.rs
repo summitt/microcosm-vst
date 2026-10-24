@@ -17,6 +17,11 @@
 //! - at the per-tick callback's return in FUN_080D6C96 (engine, control state, MOSAIC state),
 //! - and after every block (engine, control clock, layer, gains).
 //!
+//! Every engine comparison includes the random generator, and the MOSAIC state is compared as
+//! bit patterns (`mosaic_state_field_bits`), so a NaN payload cannot hide in a Debug string.
+//! `mosaic_window_sweep_matches_firmware` drives the callback directly over the protocol's
+//! sweep of Activity and Repeats.
+//!
 //! MOSAIC A is reached through MOSAIC D (from the fixture, which already has A loaded, a load
 //! of A would only reload it); B–D are loaded directly. After the last apply the run continues
 //! for 3000 blocks; input is noise in bursts ([`BURSTS`]).
@@ -31,9 +36,10 @@ use bfin_emu::{midi, Machine, Reg};
 use mc_diff::decode::{
     decode_control_clock, decode_engine_globals, decode_gains, decode_grain_engine,
     decode_grain_engine_into, decode_pitch_mod, decode_program_layer, decode_resonant_filter,
-    decode_reverb, grain_engine_field_bits, APP, CLOCK, DELAY_LINES, DESCRIPTORS, ENGINE,
-    ENGINE_LEN, ENGINE_RECORD_PTR, GAINS_LEN, GOVERNOR_MAX_INDEX, ONSET_LEVEL, PITCH_MOD_DELAY_LEN,
-    PITCH_MOD_LEN, RESONANT_FILTER_LEN, REVERB_LINES_LEN, RNG_STATE, RNG_STATE_LEN,
+    decode_reverb, grain_engine_field_bits, mosaic_state_field_bits, APP, CLOCK, DELAY_LINES,
+    DESCRIPTORS, ENGINE, ENGINE_LEN, ENGINE_RECORD_PTR, GAINS_LEN, GOVERNOR_MAX_INDEX, ONSET_LEVEL,
+    PITCH_MOD_DELAY_LEN, PITCH_MOD_LEN, RESONANT_FILTER_LEN, REVERB_LINES_LEN, RNG_STATE,
+    RNG_STATE_LEN,
 };
 use mc_diff::{mosaic_a, noise_block, read_i32s, CALLBACK_RETURN};
 use mc_dsp::chain::gains::Gains;
@@ -43,9 +49,9 @@ use mc_dsp::chain::reverb::Reverb;
 use mc_dsp::control::knobs::KnobTargets;
 use mc_dsp::control::tick::{ControlClock, LayerClock, PresetLayer, TickModules};
 use mc_dsp::presets::layer::ProgramLayer;
-use mc_dsp::presets::{program_for, PresetId, DESCRIPTOR_STEPS};
+use mc_dsp::presets::{program_for, PresetId, PresetProgram, ProgramCtx, DESCRIPTOR_STEPS};
 use mc_dsp::voice::voice::RECORD_LEN;
-use mc_dsp::voice::GrainEngine;
+use mc_dsp::voice::{GrainEngine, Rng};
 use mc_dsp::{Subdivision, BLOCK};
 
 const AUDIO_OBJ: u32 = 0x0800_4780;
@@ -187,17 +193,23 @@ impl Modules {
 struct Snap {
     pc: u32,
     engine: Vec<(String, u64)>,
+    rng: Rng,
     control: String,
-    mosaic: String,
+    /// The MOSAIC variant and state ([`mosaic_state_field_bits`]).
+    variant: u8,
+    mosaic: Vec<(String, u64)>,
     max_index: i32,
 }
 
 fn rust_snap(pc: u32, e: &GrainEngine, layer: &mut ProgramLayer, max_index: i32) -> Snap {
+    let mosaic = layer.mosaic_mut();
     Snap {
         pc,
         engine: grain_engine_field_bits(e),
+        rng: e.rng.clone(),
+        variant: mosaic.variant,
+        mosaic: mosaic_state_field_bits(&mosaic.state),
         control: format!("{:?}", layer.control),
-        mosaic: format!("{:?}", layer.mosaic_mut()),
         max_index,
     }
 }
@@ -210,11 +222,14 @@ fn fw_snap(pc: u32, m: &Machine, scratch: &mut GrainEngine) -> Snap {
         &decode_engine_globals(|a, n| m.read_bytes(a, n)),
     );
     let mut layer = decode_program_layer(|a, n| m.read_bytes(a, n));
+    let mosaic = layer.mosaic_mut();
     Snap {
         pc,
         engine: grain_engine_field_bits(scratch),
+        rng: scratch.rng.clone(),
+        variant: mosaic.variant,
+        mosaic: mosaic_state_field_bits(&mosaic.state),
         control: format!("{:?}", layer.control),
-        mosaic: format!("{:?}", layer.mosaic_mut()),
         max_index: m.read_u32(GOVERNOR_MAX_INDEX) as i32,
     }
 }
@@ -224,8 +239,10 @@ fn assert_snap_eq(at: &str, rust: &Snap, fw: &Snap) {
     assert_eq!(rust.pc, fw.pc, "{at}: snapshot point");
     let at = &format!("{at} at {:#x}", fw.pc);
     assert_fields_eq("engine", at, &rust.engine, &fw.engine);
+    assert!(rust.rng == fw.rng, "{at}: the random generator differs");
     assert_same("control state", at, &rust.control, &fw.control);
-    assert_same("MOSAIC state", at, &rust.mosaic, &fw.mosaic);
+    assert_eq!(rust.variant, fw.variant, "{at}: MOSAIC variant");
+    assert_fields_eq("MOSAIC state", at, &rust.mosaic, &fw.mosaic);
     assert_eq!(rust.max_index, fw.max_index, "{at}: max voice index");
 }
 
@@ -276,7 +293,14 @@ fn assert_layer_eq(at: &str, rust: &mut ProgramLayer, fw: &mut ProgramLayer) {
     };
     assert_same("layer", at, &scalars(rust), &scalars(fw));
     assert_same("control state", at, &rust.control, &fw.control);
-    assert_same("MOSAIC", at, &*rust.mosaic_mut(), &*fw.mosaic_mut());
+    let (r, f) = (rust.mosaic_mut(), fw.mosaic_mut());
+    assert_eq!(r.variant, f.variant, "{at}: MOSAIC variant");
+    assert_fields_eq(
+        "MOSAIC",
+        at,
+        &mosaic_state_field_bits(&r.state),
+        &mosaic_state_field_bits(&f.state),
+    );
 }
 
 /// Coverage of one run.
@@ -404,6 +428,10 @@ impl Run {
             &at,
             &grain_engine_field_bits(&self.engine),
             &fw.engine,
+        );
+        assert!(
+            self.engine.rng == fw.rng,
+            "{at}: the random generator differs"
         );
     }
 
@@ -994,6 +1022,93 @@ fn level_glide_matches_firmware() {
             &read_control(&m),
         );
     }
+}
+
+/// The per-tick callback FUN_8C0498B0 (all four variants share it).
+const MOSAIC_TICK: u32 = 0x8C04_98B0;
+
+/// FUN_8C0498B0(variant, 0) by direct call, Activity and Repeats over the protocol's sweep (131
+/// values): once together and once with Repeats in reverse order, so the sites count (from
+/// Activity) and the onset window formula (from Repeats) meet every value, including
+/// `0 < rep < 0.5` with `sites == 1`. Before each call the firmware state is decoded into Rust;
+/// after it the MOSAIC state (as bit patterns), the control state, every engine field and the
+/// random generator are compared.
+#[test]
+fn mosaic_window_sweep_matches_firmware() {
+    let mut m = mosaic_a();
+    let zero_lines = vec![0; REVERB_LINES_LEN];
+    let mut engine = Box::new(GrainEngine::new());
+    let mut scratch = Box::new(GrainEngine::new());
+    let xs = sweep();
+    let n = xs.len();
+    assert_eq!(n, 131);
+    let (mut sites, mut short_one_site, mut long_window) = ([0usize; 4], 0, 0);
+    for i in 0..2 * n {
+        let act = xs[i % n];
+        let rep = if i < n { xs[i] } else { xs[2 * n - 1 - i] };
+        let variant = (i % 4) as u8;
+        let at = format!("call {i} (variant {variant}, activity {act}, repeats {rep})");
+        let knob = |m: &Machine, k: u32| m.read_u32(k) + 8;
+        let (ka, kr) = (knob(&m, KNOB_ACTIVITY), knob(&m, KNOB_REPEATS));
+        m.write_u32(ka, act.to_bits());
+        m.write_u32(kr, rep.to_bits());
+        m.write_u32(CLOCK, m.read_u32(CLOCK).wrapping_add(48));
+        let read = |a: u32, n: usize| m.read_bytes(a, n);
+        let cc = decode_control_clock(read);
+        let mut layer = decode_program_layer(read);
+        let mods = Modules::decode(&m, &zero_lines);
+        assert_eq!(
+            (mods.knobs.activity, mods.knobs.repeats),
+            (act, rep),
+            "{at}"
+        );
+        decode_grain_engine_into(
+            &mut engine,
+            &m.read_bytes(ENGINE, ENGINE_LEN),
+            &m.read_bytes(RNG_STATE, RNG_STATE_LEN),
+            &decode_engine_globals(read),
+        );
+        let mut mosaic = layer.mosaic_mut().clone();
+        mosaic.variant = variant;
+        let mut governor = cc.governor.clone();
+        let mut ctx = ProgramCtx {
+            engine: &mut engine,
+            clock: &cc.clock,
+            governor: &mut governor,
+            hold: cc.hold.on,
+            looper: &cc.looper,
+            knobs: &mods.knobs,
+            gains: &mods.gains,
+            control: &mut layer.control,
+        };
+        m.call(MOSAIC_TICK, &[u32::from(variant), 0], CALL_BUDGET)
+            .unwrap();
+        mosaic.control_tick(false, &mut ctx);
+        let fw = fw_snap(0, &m, &mut scratch);
+        assert_fields_eq(
+            "MOSAIC state",
+            &at,
+            &mosaic_state_field_bits(&mosaic.state),
+            &fw.mosaic,
+        );
+        assert_same(
+            "control state",
+            &at,
+            &format!("{:?}", layer.control),
+            &fw.control,
+        );
+        assert_fields_eq("engine", &at, &grain_engine_field_bits(&engine), &fw.engine);
+        assert!(engine.rng == fw.rng, "{at}: the random generator differs");
+        let st = &mosaic.state;
+        sites[st.sites as usize] += 1;
+        short_one_site += usize::from(0.0 < rep && rep < 0.5 && st.sites == 1);
+        long_window += usize::from(0.5 <= rep);
+    }
+    eprintln!(
+        "sites {sites:?}, 0 < rep < 0.5 with one site: {short_one_site}, rep >= 0.5: {long_window}"
+    );
+    assert!(sites.iter().all(|&k| k > 0), "{sites:?}");
+    assert!(short_one_site > 0 && long_window > 0);
 }
 
 /// FUN_080E2B04 (a knob value as a count) over the protocol's sweep and out-of-range values.
