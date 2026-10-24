@@ -2,7 +2,7 @@
 //! buffer size, with constant reported latency, mono input sum, gains and bypass.
 //!
 //! Chain: input gain -> sanitise -> mono sum -> host->48 kHz -> 16-frame blocks -> engine
-//! -> 48 kHz->host -> latency FIFO -> bypass crossfade -> output gain.
+//! (output optionally ×−1) -> 48 kHz->host -> latency FIFO -> bypass crossfade -> output gain.
 //! Bypass is buffered and level-preserving: the output crossfade and the engine-input fade
 //! are sequenced (see `step`) so the latency of the engine path never leaves a gap.
 //! Everything is allocated in [`HostAdapter::new`]; `process` is real-time safe.
@@ -61,6 +61,8 @@ pub struct HostAdapter<E: Engine> {
     engine_in_full: usize,
     /// Set by the first `process` call, which starts in its bypass state without a ramp.
     started: bool,
+    /// Multiply the engine's output by −1 ([`HostAdapter::with_negated_output`]).
+    negate_output: bool,
     host_frames: u64,
     engine_frames: u64,
     wet: [[f32; 2]; STEP],
@@ -120,6 +122,7 @@ impl<E: Engine> HostAdapter<E> {
             engine_in: 1.0,
             engine_in_full: usize::MAX,
             started: false,
+            negate_output: false,
             host_frames: 0,
             engine_frames: 0,
             wet: [[0.0; 2]; STEP],
@@ -128,6 +131,13 @@ impl<E: Engine> HostAdapter<E> {
         };
         adapter.reset_streams();
         adapter
+    }
+
+    /// Inverts the engine's output (×−1) before the output resampler; the bypass path is
+    /// untouched. For an engine whose polarity is the inverse of the host's.
+    pub fn with_negated_output(mut self) -> Self {
+        self.negate_output = true;
+        self
     }
 
     fn initial_context() -> BlockContext {
@@ -147,6 +157,11 @@ impl<E: Engine> HostAdapter<E> {
         &self.engine
     }
 
+    /// Exchanges the engine with `other` (a move: no allocation, nothing dropped).
+    pub fn swap_engine(&mut self, other: &mut E) {
+        std::mem::swap(&mut self.engine, other);
+    }
+
     pub fn last_context(&self) -> BlockContext {
         self.last_ctx
     }
@@ -158,6 +173,12 @@ impl<E: Engine> HostAdapter<E> {
     /// Clears all audio state. Pending actions and the bypass state are kept.
     pub fn reset(&mut self) {
         self.engine.reset();
+        self.reset_keeping_engine();
+    }
+
+    /// [`HostAdapter::reset`] without resetting the engine (for an engine whose reset is not
+    /// real-time safe): the engine keeps its state.
+    pub fn reset_keeping_engine(&mut self) {
         self.clock = TransportClock::new();
         self.last_ctx = Self::initial_context();
         self.reset_streams();
@@ -331,6 +352,11 @@ impl<E: Engine> HostAdapter<E> {
         let actions = std::mem::replace(&mut self.pending, Actions::empty());
         self.engine
             .process_block(&mut self.block, &ctx, controls, actions);
+        if self.negate_output {
+            for f in &mut self.block {
+                *f = [-f[0], -f[1]];
+            }
+        }
         self.last_ctx = ctx;
         self.block_fill = 0;
         self.engine_frames += BLOCK as u64;

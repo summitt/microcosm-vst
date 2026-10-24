@@ -1,5 +1,5 @@
 use mc_dsp::{LooperState, PresetId, Subdivision};
-use mc_plugin::editor::format::{bar_states, strip_text, BarLook};
+use mc_plugin::editor::format::{bar_states, dsp_note, engine_preset, strip_text, BarLook};
 use mc_plugin::shared::StatusSnapshot;
 
 fn snap(playing: bool, looper: LooperState, pos: f32, len: f32) -> StatusSnapshot {
@@ -17,18 +17,18 @@ fn snap(playing: bool, looper: LooperState, pos: f32, len: f32) -> StatusSnapsho
 
 #[test]
 fn strip_for_mosaic_b() {
-    let t = strip_text(PresetId(21), &snap(true, LooperState::Off, 0.0, 0.0), Subdivision::Tap, false);
+    let t = strip_text(PresetId(21), PresetId(21), &snap(true, LooperState::Off, 0.0, 0.0), Subdivision::Tap, false);
     assert_eq!(t.preset, "MOSAIC B");
     assert_eq!(t.tempo, "♩ 120.0 BPM (host)");
     assert_eq!(t.subdiv, "SUBDIV TAP");
     assert_eq!(t.looper, "LOOP —");
     assert_eq!(t.direction, "FWD");
-    assert_eq!(t.dsp_note, "DSP: placeholder (dry)");
+    assert_eq!(t.dsp_note, "DSP: emulator-matched");
 }
 
 #[test]
 fn strip_loop_time() {
-    let t = strip_text(PresetId(21), &snap(true, LooperState::Playing, 7.4, 18.0), Subdivision::Tap, true);
+    let t = strip_text(PresetId(21), PresetId(21), &snap(true, LooperState::Playing, 7.4, 18.0), Subdivision::Tap, true);
     assert_eq!(t.looper, "LOOP 0:07 / 0:18");
     assert!((t.progress - 0.411).abs() < 0.001);
     assert_eq!(t.direction, "REV");
@@ -36,8 +36,37 @@ fn strip_loop_time() {
 
 #[test]
 fn strip_free_tempo_when_stopped() {
-    let t = strip_text(PresetId(21), &snap(false, LooperState::Off, 0.0, 0.0), Subdivision::Tap, false);
+    let t = strip_text(PresetId(21), PresetId(21), &snap(false, LooperState::Off, 0.0, 0.0), Subdivision::Tap, false);
     assert!(t.tempo.ends_with("(free)"), "{}", t.tempo);
+}
+
+#[test]
+fn strip_note_by_port_status() {
+    assert_eq!(dsp_note(PresetId(20)), "DSP: emulator-matched");
+    assert_eq!(dsp_note(PresetId(0)), "DSP: ARP not ported yet");
+    for p in 20..=23 {
+        assert_eq!(dsp_note(PresetId(p)), "DSP: emulator-matched", "{p}");
+    }
+    assert_eq!(dsp_note(PresetId(19)), "DSP: SEQ not ported yet");
+    assert_eq!(dsp_note(PresetId(24)), "DSP: HAZE not ported yet");
+    assert_eq!(dsp_note(PresetId(43)), "DSP: WARP not ported yet");
+    // No factory effect to name (never what the engine runs).
+    assert_eq!(dsp_note(PresetId(44)), "DSP: not ported yet");
+    // A USER slot shows the note of the effect it loads.
+    let off = snap(true, LooperState::Off, 0.0, 0.0);
+    let t = strip_text(PresetId(48), PresetId(22), &off, Subdivision::Tap, false);
+    assert_eq!((t.preset.as_str(), t.dsp_note.as_str()), ("USER 2-A", "DSP: emulator-matched"));
+    let t = strip_text(PresetId(48), PresetId(4), &off, Subdivision::Tap, false);
+    assert_eq!(t.dsp_note, "DSP: INTERRUPT not ported yet");
+}
+
+#[test]
+fn engine_preset_of_user_slots() {
+    // A factory preset runs itself; a USER slot its saved effect; an empty slot keeps the
+    // effect already running.
+    assert_eq!(engine_preset(PresetId(21), None, PresetId(0)), PresetId(21));
+    assert_eq!(engine_preset(PresetId(50), Some(PresetId(3)), PresetId(20)), PresetId(3));
+    assert_eq!(engine_preset(PresetId(50), None, PresetId(23)), PresetId(23));
 }
 
 #[test]

@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod editor;
+pub mod engine;
 pub mod gestures;
 pub mod params;
 pub mod resample;
@@ -10,9 +11,10 @@ pub mod shared;
 pub mod transport;
 pub mod user_presets;
 
-use adapter::{AdapterSettings, HostAdapter};
+use adapter::AdapterSettings;
+use engine::PluginEngine;
 use gestures::PresetOpKind;
-use mc_dsp::{Actions, DryEngine};
+use mc_dsp::Actions;
 use nih_plug::prelude::*;
 use params::{MicrocosmParams, TriggerEdges};
 use shared::{Shared, UiCommand};
@@ -25,7 +27,8 @@ use user_presets::{PresetOps, PresetSession, SessionState};
 pub struct Microcosm {
     params: Arc<MicrocosmParams>,
     shared: Arc<Shared>,
-    adapter: Option<HostAdapter<DryEngine>>,
+    /// The engine in its host adapter; built (and booted) in `initialize`.
+    engine: Option<PluginEngine>,
     edges: TriggerEdges,
     /// User-preset loads, control resolution (`ControlResolver`) and copy/save.
     presets: PresetSession,
@@ -44,7 +47,7 @@ impl Default for Microcosm {
         Self {
             params,
             shared: Arc::new(Shared::default()),
-            adapter: None,
+            engine: None,
             edges: TriggerEdges::default(),
             presets,
             published: SessionState::default(),
@@ -56,6 +59,11 @@ impl Default for Microcosm {
 }
 
 impl Microcosm {
+    /// The engine, once `initialize` has built it.
+    pub fn engine(&self) -> Option<&PluginEngine> {
+        self.engine.as_ref()
+    }
+
     /// Steps 2-5 of `process`: commands, trigger edges, preset ops/loads, control resolution.
     fn resolve_controls(&mut self) -> (mc_dsp::ControlState, Actions) {
         let mut actions = Actions::empty();
@@ -129,13 +137,11 @@ impl Plugin for Microcosm {
         self.mono_input = audio_io_layout.main_input_channels.map(NonZeroU32::get) == Some(1);
         self.max_block = (buffer_config.max_buffer_size as usize).max(1);
         self.host_rate = buffer_config.sample_rate as f64;
-        let adapter = HostAdapter::new(
-            DryEngine::default(),
-            buffer_config.sample_rate,
-            self.max_block,
-        );
-        context.set_latency_samples(adapter.latency_host_samples());
-        self.adapter = Some(adapter);
+        // Boots the engine (and its spare) here, off the audio thread: MOSAIC A is loaded
+        // before the first block (R28).
+        let engine = PluginEngine::new(buffer_config.sample_rate, self.max_block);
+        context.set_latency_samples(engine.adapter().latency_host_samples());
+        self.engine = Some(engine);
         // nih-plug also runs this after every state recall and re-activation: a trigger saved
         // high must not fire, and the loaded user preset continues with its knob overrides
         // (it reloads only if the preset param differs from the one the session applied).
@@ -155,8 +161,9 @@ impl Plugin for Microcosm {
     }
 
     fn reset(&mut self) {
-        if let Some(a) = self.adapter.as_mut() {
-            a.reset();
+        // May run on the audio thread: `PluginEngine::reset` does not allocate.
+        if let Some(e) = self.engine.as_mut() {
+            e.reset();
         }
         // Hosts reset on every processing restart: keep the loaded preset and knob overrides.
         self.edges.seed_from(&self.params);
@@ -186,7 +193,7 @@ impl Plugin for Microcosm {
         let max_block = self.max_block;
         let beats_per_frame =
             host.tempo.unwrap_or(transport::DEFAULT_TEMPO) / 60.0 / self.host_rate;
-        let Some(adapter) = self.adapter.as_mut() else {
+        let Some(engine) = self.engine.as_mut() else {
             return ProcessStatus::Normal;
         };
 
@@ -200,7 +207,7 @@ impl Plugin for Microcosm {
             let mut pending = actions;
             let mut chunk_host = host;
             for (l, r) in left.chunks_mut(max_block).zip(right.chunks_mut(max_block)) {
-                adapter.process(l, r, &chunk_host, &controls, pending, &settings);
+                engine.process(l, r, &chunk_host, &controls, pending, &settings);
                 pending = Actions::empty();
                 chunk_host.beat = chunk_host
                     .beat
@@ -208,6 +215,7 @@ impl Plugin for Microcosm {
             }
         }
 
+        let adapter = engine.adapter();
         self.shared.status.store_from(
             &adapter.last_context(),
             &adapter.status(),

@@ -2,7 +2,7 @@
 
 use super::layout::KnobId;
 use crate::shared::StatusSnapshot;
-use mc_dsp::{LooperState, PresetId, Subdivision};
+use mc_dsp::{is_ported, LooperState, PresetId, Subdivision};
 
 /// Primary label and the grey secondary (Shift-layer) label, as printed on the pedal.
 pub fn knob_label(k: KnobId) -> (&'static str, Option<&'static str>) {
@@ -45,7 +45,7 @@ pub struct StripText {
     /// Loop position, 0..=1.
     pub progress: f32,
     pub direction: &'static str,
-    pub dsp_note: &'static str,
+    pub dsp_note: String,
 }
 
 /// `m:ss`, truncating fractions; negative or non-finite values show as 0:00.
@@ -54,8 +54,32 @@ pub fn mmss(seconds: f32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The factory preset the engine runs while `selected` is chosen: `selected` itself, or for a
+/// USER slot the effect saved in it (`saved`); an empty slot keeps the effect already
+/// running (`running`), as the preset session does.
+pub fn engine_preset(selected: PresetId, saved: Option<PresetId>, running: PresetId) -> PresetId {
+    if !selected.is_user() {
+        selected
+    } else {
+        saved.unwrap_or(running)
+    }
+}
+
+/// The strip's sound-status note for the factory preset the engine runs: whether it is
+/// matched to the firmware emulator or not ported yet (it then runs the shared chain only).
+pub fn dsp_note(effect: PresetId) -> String {
+    match effect.effect() {
+        _ if is_ported(effect) => "DSP: emulator-matched".to_string(),
+        Some(e) => format!("DSP: {} not ported yet", e.name()),
+        None => "DSP: not ported yet".to_string(),
+    }
+}
+
+/// `preset` is the selected preset (named in the strip), `effect` the factory preset the
+/// engine runs for it ([`engine_preset`]; the DSP note).
 pub fn strip_text(
     preset: PresetId,
+    effect: PresetId,
     s: &StatusSnapshot,
     sub: Subdivision,
     effect_reverse: bool,
@@ -76,7 +100,7 @@ pub fn strip_text(
         looper,
         progress,
         direction: if effect_reverse { "REV" } else { "FWD" },
-        dsp_note: "DSP: placeholder (dry)",
+        dsp_note: dsp_note(effect),
     }
 }
 
