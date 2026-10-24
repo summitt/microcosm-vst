@@ -1,10 +1,12 @@
-//! Hold (and, from Task 4, Reverse) through `MicrocosmEngine` against the firmware
+//! Hold and Reverse through `MicrocosmEngine` against the firmware
 //! (re/findings/hold-reverse-survey.md).
 //!
 //! Every block of every run asserts bit-exact: the output words, the grain engine's random
-//! generator, every grain-engine field, the Hold LED's blink state and the UI-update counter
-//! (the blink draws from the shared generator, survey §8), and app+0x58 against
-//! `status().hold`.
+//! generator, every grain-engine field, the Hold LED's blink state, the Reverse LED's
+//! animation and the UI-update counter (the blink draws from the shared generator, and the
+//! Reverse LED takes those draws while it is the newer animation: survey §8, §2.5), app+0x58
+//! against `status().hold`, and app+0x47D0 against `status().reverse` and
+//! `PresetControl::reverse`.
 //!
 //! - `hold_matches_firmware_across_mosaic`: from the `mosaic-a` snapshot at 8X with Activity at
 //!   full, CC 48 on the firmware and `ControlState::hold` in Rust engage Hold while voices
@@ -17,10 +19,19 @@
 //!   below the clock).
 //! - `hold_toggled_rapidly_matches_firmware`: Hold toggled every 5 to 40 blocks.
 //! - `hold_with_knob_moves_matches_firmware`: every knob and the Time knob moved while held.
-//! - `hold_setter_matches_firmware`: FUN_080D7BE0 by direct call for every `on`, engaged and
+//! - `app_hold_setter_matches_firmware`: FUN_080D7BE0 by direct call for every `on`, engaged and
 //!   prior state, at clocks near the wrap: app+0x58, the Hold LED and every grain-engine field.
 //! - `ui_counter_phase_matches_a_cold_boot`: the UI-update counter's phase against the clock,
 //!   in the firmware and in `MicrocosmEngine::new()`.
+//! - `reverse_matches_firmware_across_mosaic`: CC 47 / `ControlState::reverse` flipped while
+//!   grains play, during preset loads, with Program Changes A→B→C→D while on, and combined
+//!   with Hold in both orders (the Reverse LED pre-empts the Hold LED's draws, and the other way
+//!   round). Grains start in each direction under each preset (counted from firmware state).
+//! - `reverse_setter_matches_firmware`: FUN_080DB372 by direct call, with the voices' requested
+//!   and latched directions mixed: app+0x47D0, every voice's +0x370, the Reverse LED and every
+//!   grain-engine field.
+//! - `leds_power_on_match_a_cold_boot`: the Hold and Reverse LED state of a cold boot
+//!   (`boot::boot`) against `MicrocosmEngine::new()`, through the boot and the engage.
 //!
 //! Debugging aid: `HOLD_TRACE=<label>` prints, for the blocks whose label contains it, the
 //! callers of every random draw the firmware makes (the draw counts in a generator mismatch say
@@ -29,18 +40,20 @@
 //! Test-side MIDI rules (re/findings/engine.md §1, §7): a control change goes to the firmware
 //! between two blocks and into `ControlState` for the next block. An unchanged CC 48 = 127 is
 //! never sent while held: the firmware re-runs its setter, which re-arms the capture, while an
-//! unchanged `ControlState` is no change.
+//! unchanged `ControlState` is no change. The same holds for CC 47: a repeat restarts the
+//! Reverse LED.
 
 use bfin_emu::audio::{self, FRAMES};
 use bfin_emu::{midi, Machine};
 use mc_diff::decode::{
     decode_engine, decode_engine_globals, decode_grain_engine_into, decode_hold_led, decode_mosaic,
-    decode_program_layer, grain_engine_field_bits, APP, CLOCK, ENGINE, ENGINE_LEN,
-    ENGINE_RECORD_PTR, RNG_STATE, RNG_STATE_LEN, UI_TICKS,
+    decode_program_layer, decode_reverse_led, grain_engine_field_bits, APP, CLOCK, ENGINE,
+    ENGINE_LEN, ENGINE_RECORD_PTR, HOLD_LED, REVERSE_LED, RNG_STATE, RNG_STATE_LEN, UI_TICKS,
 };
 use mc_diff::{mosaic_a, noise_block, read_i32s};
 use mc_dsp::chain::input::{f32_to_word, word_to_f32};
 use mc_dsp::control::hold::HoldControl;
+use mc_dsp::control::reverse::ReverseControl;
 use mc_dsp::presets::layer::ProgramLayer;
 use mc_dsp::voice::voice::RECORD_LEN;
 use mc_dsp::voice::GrainEngine;
@@ -58,6 +71,15 @@ const CTX: BlockContext = BlockContext {
 const CC_HOLD: u8 = 48;
 /// FUN_080D7BE0(app, on): the application's Hold setter.
 const SET_HOLD_APP: u32 = 0x080D_7BE0;
+/// The Reverse CC (FUN_080DE076 → FUN_080DB372(app, on, 0); on at 64 and above).
+const CC_REVERSE: u8 = 47;
+/// FUN_080DB372(app, on, quiet): the application's Reverse setter.
+const SET_REVERSE_APP: u32 = 0x080D_B372;
+/// Reverse (app+0x47D0) and a preset change in progress (app+0x335).
+const REVERSE_FLAG: u32 = APP + 0x47D0;
+const CHANGE_PENDING: u32 = APP + 0x335;
+/// An LED animation's "handler enabled" byte (the newest running animation of the group).
+const LED_ENABLED: u32 = 0x15;
 const CALL_BUDGET: u64 = 5_000_000;
 /// The engaged flag the setter gates on (app+0x66C) and the Hold flag it sets (app+0x58).
 const ENGAGED: u32 = APP + 0x66C;
@@ -102,13 +124,28 @@ struct Seen {
     /// Grain starts with Hold on in a block that began with no voice playing (the tick's
     /// `forced` is set: Hold with no active voice).
     forced_held: usize,
-    /// Grain starts with Hold on and two or more launch sites (sites 2 and 3 run while held).
+    /// Launches from MOSAIC's sites 2 or 3 with Hold on: the only users of launcher 1, whose
+    /// `last_time` a launch sets (FUN_8C0498B0's `(!r || hold)` let them run).
     multi_site_held: usize,
     /// Blocks with Hold on and MOSAIC's per-tick callback running (its target pass skips the
     /// speed-mode scaling).
     callback_held: usize,
     /// Clock wraps with Hold on.
     wraps_held: usize,
+    /// Grains started (a voice's trigger time changed) per MOSAIC variant (A–D) and direction
+    /// (the latched +0x374: forward, reverse).
+    starts: [[usize; 2]; 4],
+    /// Blocks in which a playing voice's direction differs from the one requested: a grain
+    /// keeps its direction after a flip.
+    kept: usize,
+    /// Reverse flips with a voice playing, and with a preset change in progress (app+0x335).
+    flips_playing: usize,
+    flips_loading: usize,
+    /// Blocks in which the Hold LED runs with its handler off because the Reverse LED is the
+    /// newer animation (no Hold draws), and blocks in which both run and Hold's is the enabled
+    /// one.
+    hold_led_preempted: usize,
+    reverse_led_superseded: usize,
 }
 
 impl Run {
@@ -148,6 +185,18 @@ impl Run {
             _ => panic!("CC {cc} not mirrored"),
         }
         midi::cc(&mut self.m, cc, v).unwrap();
+    }
+
+    /// Reverse on or off: CC 47 = 127 / 0 to the firmware and `ControlState::reverse` in Rust.
+    fn set_reverse(&mut self, on: bool) {
+        assert_ne!(
+            self.c.reverse, on,
+            "an unchanged CC 47 restarts the firmware's Reverse LED"
+        );
+        self.c.reverse = on;
+        midi::cc(&mut self.m, CC_REVERSE, if on { 127 } else { 0 }).unwrap();
+        self.seen.flips_playing += usize::from(self.fw.active_voices > 0);
+        self.seen.flips_loading += usize::from(self.m.read_u8(CHANGE_PENDING) != 0);
     }
 
     fn pc(&mut self, preset: u8) {
@@ -210,6 +259,8 @@ impl Run {
         );
         let led = decode_hold_led(|a, n| self.m.read_bytes(a, n));
         assert_eq!(self.e.clock.hold.led, led, "{at}: the Hold LED");
+        let led = decode_reverse_led(|a, n| self.m.read_bytes(a, n));
+        assert_eq!(self.e.clock.reverse.led, led, "{at}: the Reverse LED");
         assert_eq!(
             self.e.clock.ui_ticks,
             self.m.read_u32(UI_TICKS),
@@ -220,6 +271,11 @@ impl Run {
             self.e.status().hold,
             after.hold,
             "{at}: status().hold against app+0x58"
+        );
+        assert_eq!(
+            (self.e.status().reverse, self.e.layer.control.reverse),
+            (after.reverse, after.reverse),
+            "{at}: status().reverse and PresetControl::reverse against app+0x47D0"
         );
         self.count(&before, &after, input);
     }
@@ -233,6 +289,23 @@ impl Run {
         }
         if noise && !a.hold && !b.hold && a.trigger_time != b.trigger_time {
             s.unheld_triggers += 1;
+        }
+        if let Some(v) = a.loaded.checked_sub(20).filter(|&v| v < 4) {
+            for (k, voice) in fw.voices.iter().enumerate() {
+                if voice.trigger_time != b.trigger_times[k] && voice.trigger_time != 0 {
+                    s.starts[v as usize][usize::from(voice.dir != 0)] += 1;
+                }
+            }
+        }
+        s.kept += usize::from(
+            fw.voices
+                .iter()
+                .any(|v| v.active != 0 && v.dir != v.dir_req),
+        );
+        let (hold_led, reverse_led) = (&a.leds[0], &a.leds[1]);
+        if hold_led.0 && reverse_led.0 {
+            s.hold_led_preempted += usize::from(!hold_led.1 && reverse_led.1);
+            s.reverse_led_superseded += usize::from(hold_led.1 && !reverse_led.1);
         }
         if !(a.hold && b.hold) {
             return;
@@ -268,9 +341,9 @@ impl Run {
             if b.active == 0 {
                 s.forced_held += 1;
             }
-            if a.sites >= 2 {
-                s.multi_site_held += 1;
-            }
+        }
+        if running && a.launch1 != b.launch1 {
+            s.multi_site_held += 1;
         }
     }
 
@@ -295,15 +368,19 @@ impl Run {
 struct Firmware {
     clock: u32,
     hold: bool,
+    reverse: bool,
     engine_hold: bool,
     trigger_time: u32,
     loaded: u32,
     callback: Option<PresetId>,
     change_pending: bool,
     step: i32,
-    sites: i32,
     active: i32,
     trigger_times: Vec<u32>,
+    /// Launcher 1's last launch clock (MOSAIC's sites 2 and 3).
+    launch1: u32,
+    /// The Hold and Reverse LEDs: (running, handler enabled).
+    leds: [(bool, bool); 2],
 }
 
 impl Firmware {
@@ -313,15 +390,18 @@ impl Firmware {
         Firmware {
             clock: m.read_u32(CLOCK),
             hold: flag(m.read_u8(HOLD_FLAG)),
+            reverse: flag(m.read_u8(REVERSE_FLAG)),
             engine_hold: fw.hold != 0,
             trigger_time: l.control.trigger_time,
             loaded: l.loaded,
             callback: l.callback,
             change_pending: l.change_pending,
             step: st.step,
-            sites: st.sites,
             active: fw.active_voices,
             trigger_times: fw.voices.iter().map(|v| v.trigger_time).collect(),
+            launch1: fw.launchers[1].last_time,
+            leds: [HOLD_LED, REVERSE_LED]
+                .map(|o| (m.read_u8(o + 0xEC) == 0, m.read_u8(o + LED_ENABLED) != 0)),
         }
     }
 }
@@ -482,9 +562,10 @@ fn hold_across_the_clock_wrap_matches_firmware() {
 }
 
 /// FUN_080D7BE0 for `on`, engaged and the prior state in {0, 1}, at clocks near the wrap (the
-/// engine's deadlines wrap): app+0x58, the returned state and every grain-engine field.
+/// engine's deadlines wrap): app+0x58, the returned state and every grain-engine field. (The
+/// engine's own setter FUN_080BB59A is `mosaic.rs`'s `hold_setter_matches_firmware`.)
 #[test]
-fn hold_setter_matches_firmware() {
+fn app_hold_setter_matches_firmware() {
     let mut m = mosaic_a();
     let mut rust = Box::new(GrainEngine::new());
     let mut fw = Box::new(GrainEngine::new());
@@ -691,4 +772,261 @@ fn ui_counter_phase_matches_a_cold_boot() {
             "port, block {b}, clock {clock}"
         );
     }
+}
+
+/// `n` blocks with noise bursts.
+fn play(r: &mut Run, n: usize, seed: &mut u64, at: &str) {
+    for b in 0..n {
+        let input = burst(b, 200, 100, seed);
+        r.block(&input, &format!("{at}, block {b}"));
+    }
+}
+
+/// Reverse (CC 47 / `ControlState::reverse`) from the `mosaic-a` snapshot at 8X with Activity
+/// at full: flipped while grains play; on through Program Changes A→B→C→D, flipped twice
+/// during two of the loads and both ways under each preset; and combined with Hold in both
+/// orders, so that each LED animation is the newer one in turn (survey §2.5). Every block is
+/// bit-exact (`Run::block`).
+#[test]
+fn reverse_matches_firmware_across_mosaic() {
+    let mut r = mosaic_8x_full();
+    assert!(
+        !r.c.reverse && !r.e.status().reverse,
+        "the fixture starts with Reverse off"
+    );
+    let mut seed = 0x4E7E_0001;
+    play(&mut r, 900, &mut seed, "forward");
+    // Flips while grains play: playing grains keep their direction, new ones take the new one.
+    for k in 0..6 {
+        assert!(r.fw.active_voices > 0, "flip {k}: no voice playing");
+        r.set_reverse(!r.c.reverse);
+        play(&mut r, 300 + 70 * k, &mut seed, &format!("flip {k}"));
+    }
+    assert!(r.seen.kept > 0, "no grain kept its direction: {:?}", r.seen);
+    r.set_reverse(true);
+    play(&mut r, 300, &mut seed, "reversed");
+    // Program Changes with Reverse on; during the loads of B and D it flips off and on again.
+    for preset in [21u8, 22, 23, 20] {
+        r.pc(preset);
+        if matches!(preset, 22 | 20) {
+            let mut b = 0;
+            while r.m.read_u8(CHANGE_PENDING) == 0 {
+                play(
+                    &mut r,
+                    1,
+                    &mut seed,
+                    &format!("preset {preset} requested, {b}"),
+                );
+                b += 1;
+                assert!(b < 3000, "preset {preset}: no change in progress");
+            }
+            r.set_reverse(false);
+            play(
+                &mut r,
+                3,
+                &mut seed,
+                &format!("preset {preset} loading, off"),
+            );
+            assert!(
+                r.m.read_u8(CHANGE_PENDING) != 0,
+                "preset {preset}: the load ended"
+            );
+            r.set_reverse(true);
+        }
+        let mut b = 0;
+        while r.e.layer.loaded != u32::from(preset) || r.e.layer.change_pending {
+            play(
+                &mut r,
+                1,
+                &mut seed,
+                &format!("preset {preset} loading, {b}"),
+            );
+            b += 1;
+            assert!(b < 6000, "preset {preset} not loaded");
+        }
+        assert!(
+            r.e.status().reverse,
+            "preset {preset}: the load turned Reverse off"
+        );
+        play(
+            &mut r,
+            900,
+            &mut seed,
+            &format!("preset {preset}, reversed"),
+        );
+        r.set_reverse(false);
+        play(&mut r, 900, &mut seed, &format!("preset {preset}, forward"));
+        r.set_reverse(true);
+        play(
+            &mut r,
+            300,
+            &mut seed,
+            &format!("preset {preset}, reversed again"),
+        );
+    }
+    r.set_reverse(false);
+    play(&mut r, 300, &mut seed, "forward before Hold");
+    // Hold, then Reverse while held (the Reverse LED is newer: no Hold draws while it runs,
+    // 2 × 450 ms), then Reverse off while held (newer again), Hold off.
+    r.set_hold(true);
+    play(&mut r, 600, &mut seed, "held");
+    r.set_reverse(true);
+    play(&mut r, 1500, &mut seed, "held, reversed");
+    r.set_reverse(false);
+    play(&mut r, 3600, &mut seed, "held, forward");
+    r.set_hold(false);
+    play(&mut r, 600, &mut seed, "released");
+    // Reverse, then Hold while the Reverse LED runs (Hold's is newer), then Reverse off while
+    // held, Hold off.
+    r.set_reverse(true);
+    play(&mut r, 300, &mut seed, "reversed before Hold");
+    r.set_hold(true);
+    play(&mut r, 3600, &mut seed, "reversed, held");
+    r.set_reverse(false);
+    play(&mut r, 3600, &mut seed, "held after Reverse off");
+    r.set_hold(false);
+    play(&mut r, 600, &mut seed, "released at the end");
+    let s = &r.seen;
+    eprintln!("{s:?}");
+    for (v, d) in s.starts.iter().enumerate() {
+        assert!(
+            d[0] > 0 && d[1] > 0,
+            "variant {v}: grains started forward / reversed: {d:?}"
+        );
+    }
+    assert!(s.flips_playing >= 6 && s.flips_loading >= 4, "flips: {s:?}");
+    assert!(
+        s.hold_led_preempted > 0 && s.reverse_led_superseded > 0,
+        "LED priority: {s:?}"
+    );
+}
+
+/// FUN_080DB372(app, on, 0) for `on` and the prior state in {0, 1}, with the voices' requested
+/// and latched directions in two mixed patterns and the voices in the states 50 blocks of
+/// noise leave, at 8 clocks: app+0x47D0, every voice's +0x370 (and every other grain-engine
+/// field), and the Reverse LED.
+#[test]
+fn reverse_setter_matches_firmware() {
+    let mut m = mosaic_a();
+    let mut rust = Box::new(GrainEngine::new());
+    let mut fw = Box::new(GrainEngine::new());
+    let mut seed = 0x4E7E_0002;
+    let clocks = [
+        1_234_560,
+        1_234_561,
+        CLOCK_WRAP - 1,
+        0,
+        48,
+        40_000_000,
+        40_002_160,
+        77_777_777,
+    ];
+    let voice = |k: u32| ENGINE + 0x1F0 + 0x748 * k;
+    let mut n = 0;
+    for &clock in &clocks {
+        for _ in 0..50 {
+            audio::process_block(&mut m, &noise_block(&mut seed)).unwrap();
+        }
+        for pattern in [0x5A5u32, 0xC3A] {
+            for prior in [false, true] {
+                for on in [false, true] {
+                    m.write_u32(CLOCK, clock.wrapping_sub(2000) % CLOCK_WRAP);
+                    m.call(SET_REVERSE_APP, &[APP, u32::from(prior), 0], CALL_BUDGET)
+                        .unwrap();
+                    for k in 0..12 {
+                        let bit = pattern >> k & 1;
+                        m.write_u32(voice(k) + 0x370, bit);
+                        m.write_u32(voice(k) + 0x374, bit ^ (k & 1));
+                    }
+                    m.write_u32(CLOCK, clock);
+                    read_engine(&m, &mut rust);
+                    let mut layer: ProgramLayer = decode_program_layer(|a, n| m.read_bytes(a, n));
+                    let mut c = ReverseControl {
+                        on: flag(m.read_u8(REVERSE_FLAG)),
+                        led: decode_reverse_led(|a, n| m.read_bytes(a, n)),
+                    };
+                    assert_eq!((c.on, layer.control.reverse), (prior, prior));
+                    let active = rust.voices.iter().filter(|v| v.active != 0).count();
+                    m.call(SET_REVERSE_APP, &[APP, u32::from(on), 0], CALL_BUDGET)
+                        .unwrap();
+                    c.set(on, &mut rust, &mut layer, clock);
+                    read_engine(&m, &mut fw);
+                    let at = format!(
+                        "clock {clock}, pattern {pattern:#x}, prior {prior}, on {on}, {active} active"
+                    );
+                    let fw_on = flag(m.read_u8(REVERSE_FLAG));
+                    assert_eq!(
+                        (c.on, layer.control.reverse),
+                        (fw_on, fw_on),
+                        "{at}: app+0x47D0"
+                    );
+                    for k in 0..12 {
+                        let req = m.read_u32(voice(k) + 0x370);
+                        assert_eq!(
+                            rust.voices[k as usize].dir_req, req,
+                            "{at}: voice {k} +0x370"
+                        );
+                    }
+                    let led = decode_reverse_led(|a, n| m.read_bytes(a, n));
+                    assert_eq!(c.led, led, "{at}: the Reverse LED");
+                    let (a, b) = (grain_engine_field_bits(&rust), grain_engine_field_bits(&fw));
+                    for ((name, x), (_, y)) in a.iter().zip(&b) {
+                        assert_eq!(
+                            x, y,
+                            "{at}: engine field {name}: rust {x:#x}, firmware {y:#x}"
+                        );
+                    }
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(n, 64);
+}
+
+/// The Hold and Reverse LEDs' power-on state (both off, no variant shown) is the firmware's:
+/// a cold boot (`boot::boot`) against `MicrocosmEngine::new()` after the same blocks, then
+/// through the engage (CC 102) and the power-up preset load.
+#[test]
+fn leds_power_on_match_a_cold_boot() {
+    let mut m = bfin_emu::boot::boot(&mc_diff::elf()).unwrap();
+    let boot_blocks = (m.read_u32(CLOCK) as usize) / BLOCK;
+    let mut e = MicrocosmEngine::new();
+    let c = ControlState::default();
+    let rust_block = |e: &mut MicrocosmEngine| {
+        let mut io = [[0.0; 2]; BLOCK];
+        e.process_block(&mut io, &CTX, &c, Actions::empty());
+    };
+    for _ in 0..boot_blocks {
+        rust_block(&mut e);
+    }
+    let check = |m: &Machine, e: &MicrocosmEngine, at: &str| {
+        assert_eq!(
+            e.clock.hold.led,
+            decode_hold_led(|a, n| m.read_bytes(a, n)),
+            "{at}: the Hold LED"
+        );
+        assert_eq!(
+            e.clock.reverse.led,
+            decode_reverse_led(|a, n| m.read_bytes(a, n)),
+            "{at}: the Reverse LED"
+        );
+        assert_eq!(
+            m.read_u8(REVERSE_FLAG),
+            u8::from(e.status().reverse),
+            "{at}: app+0x47D0"
+        );
+    };
+    check(&m, &e, &format!("after the boot ({boot_blocks} blocks)"));
+    midi::cc(&mut m, 102, 127).unwrap();
+    // Through the power-up preset load (MOSAIC A) and 3000 blocks more.
+    let mut b = 0;
+    while b < 3000 || midi::preset_load_pending(&m).unwrap() {
+        audio::process_block(&mut m, &[[0; 2]; FRAMES]).unwrap();
+        rust_block(&mut e);
+        check(&m, &e, &format!("engaged, block {b}"));
+        b += 1;
+        assert!(b < 20_000, "the power-up load did not end");
+    }
+    assert_eq!(midi::loaded_preset(&m).unwrap(), 20);
 }

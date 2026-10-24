@@ -16,6 +16,7 @@ use crate::chain::pitch_mod::{DepthControl, PitchMod};
 use crate::chain::reverb::Reverb;
 use crate::control::hold::{HoldControl, UI_TICKS};
 use crate::control::knobs::{subdivision_index, KnobTargets};
+use crate::control::reverse::ReverseControl;
 use crate::rom::{f2i, i_div, i_mod, u2f};
 use crate::voice::{GrainEngine, Launcher};
 use crate::{Subdivision, BLOCK};
@@ -537,6 +538,9 @@ pub struct ControlClock {
     /// The Hold sampler (app+0x58 and its setter FUN_080D7BE0): while it is engaged the clock
     /// wrap keeps the engine's onset and launcher state.
     pub hold: HoldControl,
+    /// Reverse (app+0x47D0 and its setter FUN_080DB372) with its LED, whose animation takes
+    /// the Hold LED's draws while it is the newer one.
+    pub reverse: ReverseControl,
     /// The timer ticks since the last UI update, 0..11 [0x08012148]: the UI update (the Hold
     /// LED's steps) runs on the tick that finds it 0.
     pub ui_ticks: u32,
@@ -562,6 +566,7 @@ impl ControlClock {
             cutoff: CutoffGlide::new(),
             reverb: ReverbSequence::new(),
             hold: HoldControl::new(),
+            reverse: ReverseControl::new(),
             ui_ticks: 0,
             reported_step: 0,
         }
@@ -659,13 +664,18 @@ impl ControlClock {
 
     /// After a block's audio: the 1 ms tick when it is due (FUN_080E0BF0): the tempo clock
     /// with the mode tick, then on every 12th tick the UI update (only the Hold LED's steps
-    /// reach the engine: [`crate::control::hold::HoldLed`]).
+    /// reach the engine, [`crate::control::hold::HoldLed`], and the Reverse LED's animation
+    /// decides when they draw, [`crate::control::reverse::ReverseLed`]).
     pub fn block(&mut self, m: &mut TickModules<'_>, layer: &mut dyn PresetLayer) -> TickEvents {
         let tick = self.clock.tick_due();
         if tick {
             self.tempo_clock(None, m, layer);
             if self.ui_ticks == 0 {
-                self.hold.led.ui_update(self.clock.sample_clock, m.engine);
+                // The UI's animation list in order: the Reverse LED (index 4) before the Hold
+                // LED (index 32); the newer of the two gets the step handler.
+                let clock = self.clock.sample_clock;
+                let rival = self.reverse.led.ui_update(clock);
+                self.hold.led.ui_update(clock, rival, m.engine);
             }
             self.ui_ticks = (self.ui_ticks + 1) % UI_TICKS;
         }

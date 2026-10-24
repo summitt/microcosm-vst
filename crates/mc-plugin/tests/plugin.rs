@@ -28,6 +28,7 @@ fn status_atomics_round_trip() {
         loop_pos_s: 1.5,
         loop_len_s: 4.0,
         hold: false,
+        reverse: false,
     };
     shared.status.store_from(&ctx, &status, 123, 0b101);
     let s = shared.status.load();

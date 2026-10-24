@@ -53,6 +53,8 @@ pub struct EngineStatus {
     /// The Hold sampler is engaged (the firmware's app+0x58). It can differ from
     /// `ControlState::hold`: a request while the pedal is not engaged is dropped.
     pub hold: bool,
+    /// Reverse is on (the firmware's app+0x47D0): new grains play backwards.
+    pub reverse: bool,
 }
 
 pub trait Engine: Send {

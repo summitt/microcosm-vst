@@ -1174,6 +1174,10 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
         on: flag(app[0x58]),
         led: decode_hold_led(&read),
     };
+    c.reverse = mc_dsp::control::reverse::ReverseControl {
+        on: flag(app[0x47D0]),
+        led: decode_reverse_led(&read),
+    };
     c.ui_ticks = w(UI_TICKS) as u32;
     c.set_reported_step(c.clock.step);
     c
@@ -1207,6 +1211,35 @@ pub fn decode_hold_led(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::control:
         variant: word(&o, 0xF8),
         shown: word(&read(HOLD_LED_SHOWN, 4), 0),
         ui_variant: word(&read(UI_OBJ + 0x80, 4), 0),
+    }
+}
+
+/// The Reverse LED's animation object (list index 4, class FUN_080C328C, 10 steps).
+pub const REVERSE_LED: u32 = 0x8400_2660;
+
+/// The Reverse LED's animation ([`mc_dsp::control::reverse::ReverseLed`]) from its object.
+/// Panics if the object is not the 10-step animation the port models, or a flag is not 0/1.
+pub fn decode_reverse_led(
+    read: impl Fn(u32, usize) -> Vec<u8>,
+) -> mc_dsp::control::reverse::ReverseLed {
+    let o = read(REVERSE_LED, 0x100);
+    let flag = |off: usize| match o[off] {
+        0 => false,
+        1 => true,
+        x => panic!("Reverse LED: byte +{off:#x} is {x}, not a flag"),
+    };
+    assert_eq!(word(&o, 0x20), 10, "Reverse LED: not 10 steps");
+    // Period (ms) and cycle limit: 0 until the first start, then FUN_080C78D4's 450 and 2.
+    assert!(matches!(word(&o, 0x4C), 0 | 450), "Reverse LED period");
+    assert!(matches!(word(&o, 0x58), 0 | 2), "Reverse LED cycles");
+    mc_dsp::control::reverse::ReverseLed {
+        start_pending: flag(0x34),
+        stop_pending: flag(0xED),
+        running: !flag(0xEC),
+        requested_at: word(&o, 0x50) as u32,
+        cycle_start: word(&o, 0x18) as u32,
+        step: word(&o, 0x2C),
+        cycles: word(&o, 0x0C),
     }
 }
 
@@ -1499,6 +1532,7 @@ pub fn decode_engine(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::MicrocosmE
         ][usize::from(clock.reverb.requested)],
         preset: PresetId(layer.loaded as u8),
         hold: clock.hold.on,
+        reverse: clock.reverse.on,
         ..mc_dsp::ControlState::default()
     };
     let knobs = KnobTargets {

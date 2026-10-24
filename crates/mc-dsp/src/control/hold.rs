@@ -71,9 +71,11 @@ const CLOCK_WRAP: i32 = 86_400_000;
 /// 8), and once more when the preset variant shown changed. A cycle is 8 steps of 70 ms and
 /// restarts from the update's clock once past step 8; it repeats until Hold is released.
 ///
-/// The animation is taken to be the newest one of its priority group whenever it runs (the
-/// UI update enables only that one's handler, FUN_080C7C3C): no other LED animation of that
-/// group starts while Hold is on in the paths the engine models.
+/// The UI update enables the step handler (and so the draws) of the newest running animation
+/// of the priority group only (FUN_080C7C3C): the one whose start clock is the greatest. The
+/// one other animation of the group the engine models is the Reverse LED's
+/// ([`crate::control::reverse::ReverseLed`]); while it is the newer one the Hold LED steps
+/// without drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HoldLed {
     /// A start is pending: the next UI update initialises the animation [byte obj+0x34].
@@ -132,8 +134,11 @@ impl HoldLed {
     /// The UI update FUN_080C7C3C's two animation loops for this object, at sample clock
     /// `clock`: a pending start initialises it (its cycle from the request's clock), a pending
     /// stop ends it, and a running animation takes its step; then it copies the variant shown.
-    /// Draws from `engine`'s generator in the step handler.
-    pub fn ui_update(&mut self, clock: u32, engine: &mut GrainEngine) {
+    /// The step handler, which draws from `engine`'s generator, runs only if this animation is
+    /// the newest of its group: its start clock above `rival`, the greatest start clock of the
+    /// group's other running animations that come before it in the UI's list (0 for none; the
+    /// unsigned compare is strict, so an equal clock loses).
+    pub fn ui_update(&mut self, clock: u32, rival: u32, engine: &mut GrainEngine) {
         if self.start_pending {
             self.start_pending = false;
             self.running = true;
@@ -145,13 +150,14 @@ impl HoldLed {
             self.running = false;
         }
         if self.running {
-            self.advance(clock, engine);
+            let enabled = rival < self.requested_at;
+            self.advance(clock, enabled, engine);
         }
         self.variant = self.ui_variant;
     }
 
-    /// FUN_080C1A2A's step check for a running animation, with the handler enabled.
-    fn advance(&mut self, clock: u32, engine: &mut GrainEngine) {
+    /// FUN_080C1A2A's step check for a running animation; the handler runs if `enabled`.
+    fn advance(&mut self, clock: u32, enabled: bool, engine: &mut GrainEngine) {
         let mut since = clock.wrapping_sub(self.cycle_start) as i32;
         if since < 0 {
             since = since.wrapping_add(CLOCK_WRAP);
@@ -160,7 +166,9 @@ impl HoldLed {
         }
         let n = since / BLINK_STEP;
         if self.step < n {
-            self.step_handler(engine);
+            if enabled {
+                self.step_handler(engine);
+            }
             self.step = n;
         }
         if BLINK_STEPS < self.step {
@@ -215,14 +223,29 @@ mod tests {
         let mut clock = 0;
         while clock < 1000 + 2 * BLINK_CYCLE as u32 {
             let before = e.rng.clone();
-            led.ui_update(clock, &mut e);
+            led.ui_update(clock, 0, &mut e);
             draws += usize::from(e.rng != before);
             clock += 576;
         }
         // Two cycles: steps 0..7 draw, the eighth step's end restarts the cycle.
         assert!((14..=16).contains(&draws), "{draws} draws");
         led.stop();
-        led.ui_update(clock, &mut e);
+        led.ui_update(clock, 0, &mut e);
         assert!(!led.running);
+    }
+
+    #[test]
+    fn a_newer_animation_takes_the_draws() {
+        let mut e = Box::new(GrainEngine::new());
+        let mut led = HoldLed::new();
+        led.start(1000);
+        let mut clock = 1000;
+        while clock < 1000 + BLINK_CYCLE as u32 {
+            let before = e.rng.clone();
+            led.ui_update(clock, 1000, &mut e);
+            assert_eq!(e.rng, before, "an equal start clock loses");
+            clock += 576;
+        }
+        assert!(led.running && led.step > 0, "it still steps");
     }
 }

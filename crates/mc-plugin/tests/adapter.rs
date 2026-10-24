@@ -207,6 +207,7 @@ impl Engine for ActionRecorder {
             loop_pos_s: 0.0,
             loop_len_s: 0.0,
             hold: false,
+            reverse: false,
         }
     }
 }

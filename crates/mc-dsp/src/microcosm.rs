@@ -14,10 +14,11 @@
 //! 4. the onset level to the program layer, then [`ControlClock::block`] (the 1 ms tick with
 //!    the preset load and the preset's per-tick program).
 //!
-//! Hold is the firmware's: `ControlState::hold` reaches the Hold setter
-//! ([`crate::control::hold::HoldControl`]) through [`MicrocosmEngine::apply_controls`]. The
-//! looper (Plan 6) and Reverse (Plan 4, Task 4) are not ported: their controls are ignored and
-//! the engine runs their "off" paths, the firmware's power-on state.
+//! Hold and Reverse are the firmware's: `ControlState::hold` and `ControlState::reverse` reach
+//! their setters ([`crate::control::hold::HoldControl`],
+//! [`crate::control::reverse::ReverseControl`]) through [`MicrocosmEngine::apply_controls`].
+//! The looper (Plan 6) is not ported: its controls are ignored and the engine runs its "off"
+//! paths, the firmware's power-on state.
 //!
 //! Channels: the firmware's `L` is the channel of the second codec word (its mono input, obj+
 //! 0x9CC), `R` the first word's (obj+0xA0C). The DAW's left channel is the firmware's `L`
@@ -278,12 +279,14 @@ impl MicrocosmEngine {
     }
 
     /// The controls that changed since the last block, through the knob curves to their
-    /// setters (the firmware's knob and CC handlers), Hold (CC 48's setter FUN_080D7BE0) and a
-    /// preset change, in that order. Until the first pot scan the knobs keep their power-on
-    /// values (the scan applies the host's). Only a change runs a setter: an unchanged Hold
-    /// never re-arms the capture, as a repeated CC 48 = 127 would on the pedal. A Hold request
-    /// while not engaged is dropped, as the firmware drops it ([`EngineStatus::hold`] says
-    /// what is engaged).
+    /// setters (the firmware's knob and CC handlers), Hold (CC 48's setter FUN_080D7BE0),
+    /// Reverse (CC 47's setter FUN_080DB372) and a preset change, in that order. Until the
+    /// first pot scan the knobs keep their power-on values (the scan applies the host's). Only
+    /// a change runs a setter: an unchanged Hold
+    /// never re-arms the capture, as a repeated CC 48 = 127 would on the pedal, and an unchanged
+    /// Reverse never restarts its LED (whose animation decides when the Hold LED draws). A Hold
+    /// request while not engaged is dropped, as the firmware drops it ([`EngineStatus::hold`]
+    /// says what is engaged); Reverse has no such gate.
     pub fn apply_controls(&mut self, c: &ControlState) {
         if self.boot.engage {
             self.boot.engage = false;
@@ -303,6 +306,12 @@ impl MicrocosmEngine {
             let engaged = self.layer.control.onsets_enabled;
             let clock = self.clock.clock.sample_clock;
             self.clock.hold.set(c.hold, engaged, &mut self.grain, clock);
+        }
+        if c.reverse != self.controls.reverse {
+            let clock = self.clock.clock.sample_clock;
+            self.clock
+                .reverse
+                .set(c.reverse, &mut self.grain, &mut self.layer, clock);
         }
         if c.preset != self.controls.preset {
             self.select_preset(c.preset);
@@ -802,6 +811,7 @@ impl Engine for MicrocosmEngine {
             loop_pos_s: 0.0,
             loop_len_s: 0.0,
             hold: self.clock.hold.on,
+            reverse: self.clock.reverse.on,
         }
     }
 }
