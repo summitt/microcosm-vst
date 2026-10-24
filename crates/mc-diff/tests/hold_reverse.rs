@@ -1130,7 +1130,10 @@ fn engage_while_held_matches_firmware() {
     midi::cc(&mut r.m, 102, 127).unwrap();
     r.e.engage();
     play(&mut r, 1200, &mut seed, "engaged again");
-    assert!(!r.e.status().hold && r.fw.hold == 0, "the engage did not release Hold");
+    assert!(
+        !r.e.status().hold && r.fw.hold == 0,
+        "the engage did not release Hold"
+    );
     assert!(r.c.hold, "the release leaves the last applied hold on");
     r.check_record("after the engage");
     r.set_hold(false);
@@ -1189,7 +1192,11 @@ fn reverse_before_the_engage_matches_a_cold_boot() {
     }
     assert_eq!(m.read_u8(ENGAGED), 0, "the firmware is engaged already");
     midi::cc(&mut m, CC_REVERSE, 127).unwrap();
-    assert_eq!(m.read_u8(REVERSE_FLAG), 1, "Reverse was gated before the engage");
+    assert_eq!(
+        m.read_u8(REVERSE_FLAG),
+        1,
+        "Reverse was gated before the engage"
+    );
     assert_eq!(m.read_u8(ENGAGED), 0);
     midi::cc(&mut m, 102, 127).unwrap();
     c.reverse = true;
@@ -1206,12 +1213,19 @@ fn reverse_before_the_engage_matches_a_cold_boot() {
         );
         assert_eq!(
             (m.read_u8(REVERSE_FLAG), m.read_u8(ENGAGED)),
-            (u8::from(e.status().reverse), u8::from(e.layer.control.onsets_enabled)),
+            (
+                u8::from(e.status().reverse),
+                u8::from(e.layer.control.onsets_enabled)
+            ),
             "{at}: app+0x47D0 and app+0x66C"
         );
         read_engine(&m, &mut fw);
         let dirs = |g: &GrainEngine| g.voices.iter().map(|v| v.dir_req).collect::<Vec<_>>();
-        assert_eq!(dirs(&e.grain), dirs(&fw), "{at}: the voices' requested directions");
+        assert_eq!(
+            dirs(&e.grain),
+            dirs(&fw),
+            "{at}: the voices' requested directions"
+        );
         b += 1;
         assert!(b < 20_000, "the power-up load did not end");
     }

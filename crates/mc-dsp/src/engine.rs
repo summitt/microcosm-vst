@@ -48,7 +48,14 @@ impl Actions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LooperState { Off, Armed, Recording, Playing, Overdubbing, Stopped }
+pub enum LooperState {
+    Off,
+    Armed,
+    Recording,
+    Playing,
+    Overdubbing,
+    Stopped,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineStatus {

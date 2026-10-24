@@ -852,7 +852,11 @@ mod tests {
     #[test]
     fn ported_presets_are_the_ones_with_a_program() {
         for p in 0..crate::PRESET_COUNT {
-            assert_eq!(is_ported(PresetId(p)), program_for(PresetId(p)).is_some(), "{p}");
+            assert_eq!(
+                is_ported(PresetId(p)),
+                program_for(PresetId(p)).is_some(),
+                "{p}"
+            );
         }
     }
 }

@@ -26,7 +26,17 @@ impl Engine for DryEngine {
         self.looper_on = controls.looper_on;
     }
     fn status(&self) -> EngineStatus {
-        let looper = if self.looper_on { LooperState::Armed } else { LooperState::Off };
-        EngineStatus { looper, loop_pos_s: 0.0, loop_len_s: 0.0, hold: false, reverse: false }
+        let looper = if self.looper_on {
+            LooperState::Armed
+        } else {
+            LooperState::Off
+        };
+        EngineStatus {
+            looper,
+            loop_pos_s: 0.0,
+            loop_len_s: 0.0,
+            hold: false,
+            reverse: false,
+        }
     }
 }

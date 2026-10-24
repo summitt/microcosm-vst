@@ -584,17 +584,32 @@ fn hold_release_action_drops_hold_until_the_next_edge() {
     block(&mut e, &held, Actions::empty());
     assert!(e.status().hold && e.grain.hold == 1, "Hold not engaged");
     block(&mut e, &held, Actions::HOLD_RELEASE);
-    assert!(!e.status().hold && e.grain.hold == 0, "the action did not release Hold");
-    assert!(!e.clock.hold.led.running || e.clock.hold.led.stop_pending, "the LED still blinks");
+    assert!(
+        !e.status().hold && e.grain.hold == 0,
+        "the action did not release Hold"
+    );
+    assert!(
+        !e.clock.hold.led.running || e.clock.hold.led.stop_pending,
+        "the LED still blinks"
+    );
     for _ in 0..100 {
         block(&mut e, &held, Actions::empty());
-        assert!(!e.status().hold, "an unchanged hold = true engaged Hold again");
+        assert!(
+            !e.status().hold,
+            "an unchanged hold = true engaged Hold again"
+        );
     }
     // A control change and the release in one block: the release comes after it.
     block(&mut e, &c, Actions::empty());
     block(&mut e, &held, Actions::HOLD_RELEASE);
-    assert!(!e.status().hold, "the release ran before the block's Hold change");
+    assert!(
+        !e.status().hold,
+        "the release ran before the block's Hold change"
+    );
     block(&mut e, &c, Actions::empty());
     block(&mut e, &held, Actions::empty());
-    assert!(e.status().hold && e.grain.hold == 1, "off→on did not engage Hold again");
+    assert!(
+        e.status().hold && e.grain.hold == 1,
+        "off→on did not engage Hold again"
+    );
 }

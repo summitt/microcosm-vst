@@ -4,7 +4,14 @@ use crate::presets::PresetId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Subdivision { Quarter, Half, Tap, Double, Quad, Octuple }
+pub enum Subdivision {
+    Quarter,
+    Half,
+    Tap,
+    Double,
+    Quad,
+    Octuple,
+}
 
 impl Subdivision {
     pub fn label(self) -> &'static str {
@@ -32,7 +39,12 @@ impl Subdivision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ReverbMode { BrightRoom, DarkMedium, LargeHall, Ambient }
+pub enum ReverbMode {
+    BrightRoom,
+    DarkMedium,
+    LargeHall,
+    Ambient,
+}
 
 impl ReverbMode {
     pub fn label(self) -> &'static str {
@@ -46,13 +58,23 @@ impl ReverbMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FadeShape { InOut, InOnly, OutOnly }
+pub enum FadeShape {
+    InOut,
+    InOnly,
+    OutOnly,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopOrder { RecPlayDub, RecDubPlay }
+pub enum LoopOrder {
+    RecPlayDub,
+    RecDubPlay,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HoldStyle { Toggle, Momentary }
+pub enum HoldStyle {
+    Toggle,
+    Momentary,
+}
 
 /// Serialised in saved user presets. Missing fields take their default (older saves) and
 /// unknown fields are ignored (newer saves); enum variant names are part of the format.
