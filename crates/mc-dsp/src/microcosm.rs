@@ -51,7 +51,7 @@ pub fn is_ported(preset: PresetId) -> bool {
 }
 
 /// The sample counter obj+0x234 wraps here (the sample clock's 30 minutes).
-const COUNTER_WRAP: u32 = 86_400_000;
+const COUNTER_WRAP: u32 = crate::idioms::CLOCK_WRAP;
 /// A relay switch settles for this many samples (obj+0x10F0 + 0x4B0).
 const RELAY_SETTLE: u32 = 1200;
 /// The mono-sum gain of input mode 5 (word 0x11902B60, written once at start-up): 0.5.
@@ -608,12 +608,7 @@ impl MicrocosmEngine {
     /// when it has run out) and the switch sequencing FUN_11A01C4A when a change is pending.
     fn relay_tick(&mut self) {
         if self.relay.settling {
-            let mut t = self.relay.since.wrapping_add(RELAY_SETTLE) as i32;
-            if t < 0 {
-                t = t.wrapping_add(COUNTER_WRAP as i32);
-            } else if COUNTER_WRAP as i32 <= t {
-                t = t.wrapping_sub(COUNTER_WRAP as i32);
-            }
+            let t = crate::idioms::wrap_clock(self.relay.since.wrapping_add(RELAY_SETTLE) as i32);
             if (t as u32) < self.sample_count {
                 self.relay.settling = false;
             }

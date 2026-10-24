@@ -6,6 +6,7 @@
 //! pass voice numbers) and panic here on a bad index.
 
 use crate::fixed::{mul_fr_t, Fr32};
+use crate::idioms::{elapsed, wrap_clock};
 use crate::rom::{f2i, f2u, f_to_accum, f_to_fr32, i2f, u2f};
 
 use super::engine::{GrainEngine, Launcher, NO_VOICE, SCRATCH_LEN, VOICES};
@@ -678,7 +679,7 @@ impl GrainEngine {
             lr.count = a.end_voice;
             lr.start_time = clock;
         }
-        let age = wrap_clock(clock.wrapping_sub(lr.last_time) as i32);
+        let age = elapsed(clock, lr.last_time) as i32;
         lr.due = (lr.interval < age as u32) as u8;
         if a.forced != 0 || lr.len_arg != a.len {
             self.launchers[l].due = 1;
@@ -769,18 +770,6 @@ impl GrainEngine {
         lr.voice = v;
         lr.count -= 1;
         true
-    }
-}
-
-/// A clock difference wrapped once into `0..86 400 000`.
-fn wrap_clock(x: i32) -> i32 {
-    let m = super::engine::CLOCK_WRAP;
-    if x < 0 {
-        x.wrapping_add(m)
-    } else if m <= x {
-        x.wrapping_sub(m)
-    } else {
-        x
     }
 }
 

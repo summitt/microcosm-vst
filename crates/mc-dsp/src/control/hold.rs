@@ -7,6 +7,7 @@
 //! the preset variant shown changed. [`HoldLed`] models the animation's timing and its draws,
 //! nothing of the light.
 
+use crate::idioms::elapsed;
 use crate::voice::GrainEngine;
 
 /// The Hold sampler as the application object holds it, with its LED.
@@ -62,7 +63,6 @@ const BLINK_STEP: i32 = BLINK_CYCLE / BLINK_STEPS;
 pub const UI_TICKS: u32 = 12;
 /// The animation's step handler FUN_080C3C26 draws a fade time in this range (ms) per step.
 const FADE_MS: (i32, i32) = (300, 600);
-const CLOCK_WRAP: i32 = 86_400_000;
 
 /// The Hold LED's blink (the animation object 0x8400417C, its UI-update steps FUN_080C1A2A and
 /// its mode-2 step handler FUN_080C3C26), reduced to what reaches the random generator. While
@@ -158,12 +158,7 @@ impl HoldLed {
 
     /// FUN_080C1A2A's step check for a running animation; the handler runs if `enabled`.
     fn advance(&mut self, clock: u32, enabled: bool, engine: &mut GrainEngine) {
-        let mut since = clock.wrapping_sub(self.cycle_start) as i32;
-        if since < 0 {
-            since = since.wrapping_add(CLOCK_WRAP);
-        } else if CLOCK_WRAP <= since {
-            since -= CLOCK_WRAP;
-        }
+        let since = elapsed(clock, self.cycle_start) as i32;
         let n = since / BLINK_STEP;
         if self.step < n {
             if enabled {

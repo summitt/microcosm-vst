@@ -6,6 +6,7 @@ pub mod control;
 pub mod controls;
 pub mod engine;
 pub mod fixed;
+pub mod idioms;
 pub mod microcosm;
 pub mod placeholder;
 pub mod presets;

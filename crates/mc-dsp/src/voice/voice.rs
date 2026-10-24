@@ -24,11 +24,12 @@ use crate::rom::{
 
 use super::rng::Rng;
 use super::window::{window_block, WindowShape};
+use crate::idioms::{elapsed, wrap_once};
 
 /// Samples in the circular record buffer.
 pub const RECORD_LEN: i32 = 0x18_0000;
 /// The sample clock wraps here (30 min at 48 kHz).
-pub const CLOCK_WRAP: i32 = 86_400_000;
+pub const CLOCK_WRAP: i32 = crate::idioms::CLOCK_WRAP as i32;
 /// A grain length above [`RECORD_LEN`] is replaced by this.
 const DEFAULT_LEN: u32 = 12_000;
 /// Shortest randomised grain length (the low bound of the random-length draw).
@@ -482,27 +483,13 @@ fn lerp(x: Fr32, next: Fr32, frac: Fr32, inv: Fr32) -> Fr32 {
     add_sat(mul_fr_t(next, frac), mul_fr_t(x, inv))
 }
 
-/// A sample index wrapped once into `0..len` (0 for a zero length).
+/// A step index wrapped once into `0..len`, and 0 for a zero length (the firmware tests the
+/// length first): [`wrap_once`] with that guard.
 fn wrap_len(k: i32, len: i32) -> i32 {
     if len == 0 {
         0
-    } else if k < 0 {
-        k.wrapping_add(len)
-    } else if len <= k {
-        k.wrapping_sub(len)
     } else {
-        k
-    }
-}
-
-/// `x` wrapped once into `0..m` (the firmware's single add or subtract).
-fn wrap(x: i32, m: i32) -> i32 {
-    if x < 0 {
-        x.wrapping_add(m)
-    } else if x >= m {
-        x.wrapping_sub(m)
-    } else {
-        x
+        wrap_once(k, len)
     }
 }
 
@@ -900,7 +887,7 @@ impl Voice {
                         self.start_offset = START_OFFSET;
                     } else {
                         let back = (self.start_offset as u32).wrapping_sub(age) as i32;
-                        self.start = wrap(self.start.wrapping_sub(back), RECORD_LEN);
+                        self.start = wrap_once(self.start.wrapping_sub(back), RECORD_LEN);
                     }
                     if self.dir == 1 {
                         self.reverse_from(self.onset_time, ctx);
@@ -929,7 +916,7 @@ impl Voice {
         if self.interval > MAX_INTERVAL {
             self.interval = MAX_INTERVAL;
         }
-        self.read_start = wrap(
+        self.read_start = wrap_once(
             self.start
                 .wrapping_sub(self.start_offset)
                 .wrapping_sub(self.interval as i32),
@@ -1096,8 +1083,8 @@ impl Voice {
             .wrapping_sub(self.read_offset_now)
             .wrapping_sub(back);
         let next = wrap_len(self.step_index.wrapping_add(1), len);
-        self.read_next = wrap(base.wrapping_add(next.wrapping_mul(dir)), RECORD_LEN);
-        self.read_pos = wrap(
+        self.read_next = wrap_once(base.wrapping_add(next.wrapping_mul(dir)), RECORD_LEN);
+        self.read_pos = wrap_once(
             base.wrapping_add(dir.wrapping_mul(self.step_index)),
             RECORD_LEN,
         );
@@ -1123,11 +1110,11 @@ impl Voice {
             };
             self.xfade_index = j as u32;
             let m = si.wrapping_sub(len);
-            self.loop_next = wrap(
+            self.loop_next = wrap_once(
                 base.wrapping_add(m.wrapping_add(1).wrapping_mul(dir)),
                 RECORD_LEN,
             );
-            self.loop_pos = wrap(base.wrapping_add(m.wrapping_mul(dir)), RECORD_LEN);
+            self.loop_pos = wrap_once(base.wrapping_add(m.wrapping_mul(dir)), RECORD_LEN);
             let (pl, pr) = record.read(self.loop_pos);
             let (ql, qr) = record.read(self.loop_next);
             self.loop_l = lerp(pl, ql, frac, inv);
@@ -1264,7 +1251,7 @@ impl Voice {
             }
             self.env_block[i] = Fr32::MAX;
             let at = |delay: i32| {
-                wrap(
+                wrap_once(
                     (i as i32).wrapping_add(write_pos.wrapping_sub(delay).wrapping_sub(16)),
                     RECORD_LEN,
                 )
@@ -1319,12 +1306,12 @@ impl Voice {
     /// younger than the grain's offset (or half its length), the grain plays back from
     /// `len - 1`; otherwise it starts `len - 1` samples after the onset.
     fn reverse_from(&mut self, time: u32, ctx: &TriggerCtx) {
-        let age = wrap((ctx.clock as i32).wrapping_sub(time as i32), CLOCK_WRAP);
+        let age = elapsed(ctx.clock, time) as i32;
         let last = (self.len as i32).wrapping_sub(1);
         if age < self.start_offset.max(self.half_len as i32) {
             self.start_offset = last;
         } else {
-            self.start = wrap(last.wrapping_add(self.start), RECORD_LEN);
+            self.start = wrap_once(last.wrapping_add(self.start), RECORD_LEN);
         }
     }
 }

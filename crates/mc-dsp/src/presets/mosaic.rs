@@ -6,8 +6,9 @@
 //! targets from how recent each voice's onset is, and drives the engine delay from Activity
 //! and Repeats. The four variants share one state, as in the firmware.
 
-use super::control::{elapsed, glide, GLIDE_OFFSET};
-use super::{PresetId, PresetProgram, ProgramCtx};
+use super::control::{glide, GLIDE_OFFSET};
+use super::{PresetId, PresetProgram, ProgramCtx, DESCRIPTOR_STEPS};
+use crate::idioms::{above_zero, below_zero, elapsed};
 use crate::rom::{f2i, f2u, i2f, u2f};
 use crate::voice::LaunchArgs;
 
@@ -43,8 +44,8 @@ const SPEED_SETS: [[u32; VOICES]; 4] = {
     s
 };
 
-/// Steps per pattern (the descriptors' +0xC): A–C 8, D 2.
-const STEPS: [u32; 4] = [8, 8, 8, 2];
+/// MOSAIC A's preset index; B–D follow it.
+const FIRST_PRESET: usize = 20;
 /// The applies' maximum voice index (0x0800D450).
 const MAX_VOICE_INDEX: i32 = 10;
 /// Voice levels the applies set: A 0.6, B–D 0.9.
@@ -152,7 +153,8 @@ pub struct Mosaic {
     pub state: MosaicState,
 }
 
-/// `variant` (0 = A … 3 = D) as a table index; above 3 reads as D.
+/// `variant` (0 = A … 3 = D) as a table index. `Mosaic::variant` is public (a restored state
+/// sets it): one above 3 is read as D rather than indexing past the tables in the audio path.
 fn variant_index(variant: u8) -> usize {
     usize::from(variant.min(3))
 }
@@ -163,16 +165,15 @@ pub fn knob_count(n: i32, x: f32) -> i32 {
     f2i(i2f(p) * x + 0.5).min(p)
 }
 
-/// The firmware's inline "negative" test (sign set, not -0, not NaN).
-fn below_zero(x: f32) -> bool {
-    let b = x.to_bits() as i32;
-    b <= 0xFF80_0000_u32 as i32 && b != i32::MIN
-}
-
-/// The firmware's inline "positive" test (sign clear, not +0, not NaN).
-fn above_zero(x: f32) -> bool {
-    let b = x.to_bits() as i32;
-    b > 0 && b <= 0x7F80_0000
+/// `1 - min(elapsed(clock, t) / window, 1)` (FUN_8C049834 and FUN_8C04978C, and the
+/// callback's inline copy): 1 at `t`, falling to 0 over the onset window `window` (samples).
+fn recency(window: f32, clock: u32, t: u32) -> f32 {
+    let f = if clock < t.wrapping_add(f2u(window)) {
+        i2f(elapsed(clock, t) as i32) / window
+    } else {
+        1.0
+    };
+    1.0 - f
 }
 
 impl Mosaic {
@@ -183,27 +184,9 @@ impl Mosaic {
         }
     }
 
-    /// The variant as a table index. `variant` is public (a restored state sets it): one
-    /// above 3 is read as D rather than indexing past the tables in the audio path.
-    fn variant_index(&self) -> usize {
-        variant_index(self.variant)
-    }
-
     /// The speed set of the variant (one speed mode per voice).
     pub fn speed_set(&self) -> [u32; VOICES] {
-        SPEED_SETS[self.variant_index()]
-    }
-
-    /// `1 - min(elapsed(clock, t) / window, 1)` (FUN_8C049834 and FUN_8C04978C): 1 at `t`,
-    /// falling to 0 over the onset window.
-    fn recency(&self, clock: u32, t: u32) -> f32 {
-        let w = self.state.window;
-        let f = if clock < t.wrapping_add(f2u(w)) {
-            i2f(elapsed(clock, t) as i32) / w
-        } else {
-            1.0
-        };
-        1.0 - f
+        SPEED_SETS[variant_index(self.variant)]
     }
 
     /// The apply: A's 0x8C048D94 (`a`) or B–D's shared 0x8C049134. Both reset the engine and
@@ -291,7 +274,7 @@ impl Mosaic {
             let e = &*ctx.engine;
             let t0 = e.voices[i].trigger_time;
             let speed = e.speed_mode(i);
-            let mut t = self.recency(clock, t0);
+            let mut t = recency(self.state.window, clock, t0);
             if !ctx.hold {
                 if speed == 1 {
                     t *= 0.75;
@@ -352,7 +335,7 @@ impl Mosaic {
 
 impl PresetProgram for Mosaic {
     fn steps(&self) -> u32 {
-        STEPS[self.variant_index()]
+        u32::from(DESCRIPTOR_STEPS[FIRST_PRESET + variant_index(self.variant)])
     }
 
     /// 0x8C048D94 (A) / 0x8C048F40, 0x8C048FE4, 0x8C049088 (B–D, through 0x8C049134).
@@ -488,15 +471,7 @@ impl PresetProgram for Mosaic {
         };
         st.window = st.window_ms * 48.0;
         let hc = e.hold_clock as u32;
-        let rec = {
-            let w = st.window;
-            let f = if clock < hc.wrapping_add(f2u(w)) {
-                i2f(elapsed(clock, hc) as i32) / w
-            } else {
-                1.0
-            };
-            1.0 - f
-        };
+        let rec = recency(st.window, clock, hc);
         st.recency = if below_zero(rec) { 0.0 } else { rec };
         e.set_onset_window(f2u(st.window), clock);
         e.set_direction_all(u32::from(ctx.control.reverse));

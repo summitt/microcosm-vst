@@ -12,11 +12,12 @@
 //! 3. the next tick's FUN_080D6C96 ([`PresetLayer::control_tick`]) runs the apply, then the
 //!    onset trigger and the per-tick callback the apply registered.
 
-use super::control::{elapsed, PresetControl};
+use super::control::PresetControl;
 use super::{program_for, Mosaic, PresetId, PresetProgram, ProgramCtx, DESCRIPTOR_STEPS};
 use crate::chain::gains::Gains;
 use crate::control::tick::{Clock, LayerClock, PresetLayer, TickModules};
 use crate::fixed::Fr32;
+use crate::idioms::elapsed;
 use crate::rom::f2u;
 use crate::voice::GrainEngine;
 use crate::{Effect, FACTORY_COUNT, PRESET_COUNT};

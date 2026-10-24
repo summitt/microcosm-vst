@@ -17,6 +17,7 @@ use crate::chain::band_filter::BandFilter;
 use crate::chain::gains::Gains;
 use crate::chain::pitch_mod::PitchMod;
 use crate::fixed::{add_sat, mul_fr_t, Fr32};
+use crate::idioms::wrap_once;
 use crate::rom::{
     f2i, f_to_fr32, fr32_to_f, negative_bits, vecsmlt_fr32, vecvadd_fr32, vecvmlt_fr32,
 };
@@ -126,18 +127,10 @@ pub const MODES: [Mode; 4] = [
     },
 ];
 
-/// The firmware's single-wrap of a ring index: one period added below 0, subtracted at or
-/// above it.
+/// The firmware's single-wrap of a ring index ([`wrap_once`]), as a line index.
 #[inline]
 fn wrap(i: i32, len: i32) -> usize {
-    let w = if i < 0 {
-        i + len
-    } else if len <= i {
-        i - len
-    } else {
-        i
-    };
-    w as usize
+    wrap_once(i, len) as usize
 }
 
 /// A short stereo all-pass (FUN_11A06C08; struct 0x48 bytes at audio obj+0x620, +0x668,

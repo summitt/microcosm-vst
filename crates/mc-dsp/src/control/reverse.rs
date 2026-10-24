@@ -11,6 +11,7 @@
 //! step handler instead of the Hold LED's, and the Hold LED's draws from the shared generator
 //! stop (§2.5). [`ReverseLed`] models its lifetime for that.
 
+use crate::idioms::elapsed;
 use crate::presets::ProgramLayer;
 use crate::voice::GrainEngine;
 
@@ -60,7 +61,6 @@ const STEPS: i32 = 10;
 const STEP: i32 = CYCLE / STEPS;
 /// The animation runs this many cycles, then stops (FUN_080C170E's count argument).
 const CYCLES: i32 = 2;
-const CLOCK_WRAP: i32 = 86_400_000;
 
 /// The Reverse LED's animation (object 0x84002660 and the generic steps FUN_080C1A2A), reduced
 /// to its lifetime: a start pends until the next UI update, which starts the first cycle from
@@ -133,12 +133,7 @@ impl ReverseLed {
 
     /// FUN_080C1A2A's step check for a running animation (the handler draws nothing).
     fn advance(&mut self, clock: u32) {
-        let mut since = clock.wrapping_sub(self.cycle_start) as i32;
-        if since < 0 {
-            since = since.wrapping_add(CLOCK_WRAP);
-        } else if CLOCK_WRAP <= since {
-            since -= CLOCK_WRAP;
-        }
+        let since = elapsed(clock, self.cycle_start) as i32;
         let n = since / STEP;
         if self.step < n {
             self.step = n;

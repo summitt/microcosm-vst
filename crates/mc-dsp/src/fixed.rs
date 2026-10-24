@@ -55,12 +55,12 @@ pub fn neg_sat(a: Fr32) -> Fr32 {
 
 /// The 40-bit accumulator range (Blackfin `A0`/`A1`: 32-bit `.W` plus the 8-bit `.X`), as a
 /// sign-extended `i64`.
-const ACC_MAX: i64 = (1 << 39) - 1;
-const ACC_MIN: i64 = -(1 << 39);
+pub const ACC_MAX: i64 = (1 << 39) - 1;
+pub const ACC_MIN: i64 = -(1 << 39);
 
 /// Sign-extends the low 40 bits of `v` (an accumulator loaded from `.W` and `.X`).
 #[inline]
-fn acc40(v: i64) -> i64 {
+pub fn acc40(v: i64) -> i64 {
     (v << 24) >> 24
 }
 

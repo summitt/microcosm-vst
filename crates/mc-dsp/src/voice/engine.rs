@@ -13,6 +13,7 @@
 //! `setters.rs`.
 
 use crate::fixed::{abs_sat, add_sat, mul_fr_t, sub_sat, Fr32};
+use crate::idioms::{elapsed, wrap_clock, wrap_once};
 use crate::rom::{f_to_fr32, fr32_to_f};
 
 use super::delay::GrainDelay;
@@ -31,8 +32,8 @@ pub const NO_VOICE: i32 = 0x472;
 pub const NO_SLOT: u32 = 0x473;
 /// Marks an onset history entry as empty (its position and its age).
 pub const ONSET_EMPTY: i32 = 0x18_0001;
-/// The sample clock's wrap (30 min at 48 kHz).
-pub const CLOCK_WRAP: i32 = 86_400_000;
+/// The sample clock's wrap (30 min at 48 kHz), as the engine's signed clock fields hold it.
+pub const CLOCK_WRAP: i32 = crate::idioms::CLOCK_WRAP as i32;
 /// The clock must be past this (2 s) before the delay-level and delay-gain setters take
 /// effect.
 pub const WARM_UP: u32 = 0x1_7700;
@@ -218,17 +219,6 @@ impl std::fmt::Debug for GrainEngine {
 impl Default for GrainEngine {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// `x` wrapped once into `0..m` with the firmware's single add or subtract.
-fn wrap_once(x: i32, m: i32) -> i32 {
-    if x < 0 {
-        x.wrapping_add(m)
-    } else if m <= x {
-        x.wrapping_sub(m)
-    } else {
-        x
     }
 }
 
@@ -538,7 +528,7 @@ impl GrainEngine {
                     t
                 };
             }
-            let age = wrap_once(clock.wrapping_sub(h.time[i]) as i32, CLOCK_WRAP) as u32;
+            let age = elapsed(clock, h.time[i]);
             h.age[i] = age;
             let mut valid = 1;
             if self.hold == HOLD_OFF && (self.onset_window < age || h.pos[i] == ONSET_EMPTY) {
@@ -548,7 +538,7 @@ impl GrainEngine {
             h.valid[i] = valid;
         }
         if self.hold == HOLD_FROZEN {
-            self.hold_clock = wrap_once(self.hold_clock.wrapping_add(BLOCK as i32), CLOCK_WRAP);
+            self.hold_clock = wrap_clock(self.hold_clock.wrapping_add(BLOCK as i32));
         }
     }
 

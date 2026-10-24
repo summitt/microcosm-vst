@@ -7,6 +7,7 @@
 //! target to the global instance.
 
 use crate::fixed::{add_sat, mul_fr_t, Fr32};
+use crate::idioms::wrap_once;
 use crate::rom::{f2i, f_to_fr32, fr32_to_f, sin_fr32};
 
 /// Samples per channel in the delay line.
@@ -90,13 +91,7 @@ impl Default for PitchMod {
 /// The firmware's single wrap of a delay-line index: one period added or subtracted.
 #[inline]
 fn wrap(i: i32) -> i32 {
-    if i < 0 {
-        i + DELAY_LEN as i32
-    } else if i >= DELAY_LEN as i32 {
-        i - DELAY_LEN as i32
-    } else {
-        i
-    }
+    wrap_once(i, DELAY_LEN as i32)
 }
 
 /// A wrapped index as a slice index. The firmware indexes without a bound; from a valid state

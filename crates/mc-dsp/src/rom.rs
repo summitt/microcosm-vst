@@ -13,23 +13,16 @@
 //! - the control-layer helpers `divmod`, `udivmod`, `divmod64`, `shl64` and the switch
 //!   dispatcher: not on the audio path.
 
-use crate::fixed::Fr32;
+use crate::fixed::{acc40, Fr32, ACC_MAX, ACC_MIN};
 
 /// A 9.31 `accum` (40-bit accumulator) value, sign-extended to 64 bits.
 pub type Accum = i64;
 
 const ONE: f64 = 2_147_483_648.0;
-const ACCUM_MAX: i64 = (1 << 39) - 1;
-const ACCUM_MIN: i64 = -(1 << 39);
 
 /// Rounds `v * 2^31` to nearest and saturates to fract32.
 fn to_fr32(v: f64) -> Fr32 {
     (v * ONE).round() as i32 // `as` saturates
-}
-
-/// Sign-extends the low 40 bits (an accumulator's W:X parts).
-fn acc40(v: i64) -> i64 {
-    (v << 24) >> 24
 }
 
 /// Rounds a fract32 x fract32 product sum (scaled by 2^62) to fract32: to nearest, ties to even,
@@ -154,9 +147,9 @@ pub fn gen_window(w: &mut [Fr32], beta: f64, a: usize, n: usize) {
 pub fn accum_div(a: Accum, b: Accum) -> Accum {
     let (a, b) = (acc40(a) as i128, acc40(b) as i128);
     match b {
-        0 if a < 0 => ACCUM_MIN,
-        0 => ACCUM_MAX,
-        _ => ((a << 31) / b).clamp(ACCUM_MIN as i128, ACCUM_MAX as i128) as i64,
+        0 if a < 0 => ACC_MIN,
+        0 => ACC_MAX,
+        _ => ((a << 31) / b).clamp(ACC_MIN as i128, ACC_MAX as i128) as i64,
     }
 }
 
@@ -164,7 +157,7 @@ pub fn accum_div(a: Accum, b: Accum) -> Accum {
 /// 40-bit range. Only the low 40 bits of each operand count.
 pub fn accum_mul(a: Accum, b: Accum) -> Accum {
     let p = (acc40(a) as i128 * acc40(b) as i128) >> 31;
-    p.clamp(ACCUM_MIN as i128, ACCUM_MAX as i128) as i64
+    p.clamp(ACC_MIN as i128, ACC_MAX as i128) as i64
 }
 
 // ---- conversions --------------------------------------------------------------------------
@@ -182,7 +175,7 @@ pub fn fr32_to_f(x: Fr32) -> f32 {
 /// `f_to_accum` (0x040213D4): `x * 2^31` truncated toward zero, saturated to 40 bits; NaN
 /// gives 0.
 pub fn f_to_accum(x: f32) -> Accum {
-    ((x as f64 * ONE).trunc() as i64).clamp(ACCUM_MIN, ACCUM_MAX)
+    ((x as f64 * ONE).trunc() as i64).clamp(ACC_MIN, ACC_MAX)
 }
 
 /// `i64_to_f` (0x040216D8): `(float)x`, round to nearest even. Callers scale an accumulator by
@@ -518,9 +511,9 @@ mod tests {
     fn accum_ops() {
         const ONE: i64 = 1 << 31;
         assert_eq!(accum_div(ONE, 15 * ONE), ONE / 15);
-        assert_eq!(accum_div(-ONE, 0), ACCUM_MIN);
+        assert_eq!(accum_div(-ONE, 0), ACC_MIN);
         assert_eq!(accum_mul(2 * ONE, 3 * ONE), 6 * ONE);
-        assert_eq!(accum_mul(ACCUM_MAX, ACCUM_MAX), ACCUM_MAX);
+        assert_eq!(accum_mul(ACC_MAX, ACC_MAX), ACC_MAX);
     }
 
     #[test]

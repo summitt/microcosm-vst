@@ -17,6 +17,7 @@ use crate::chain::reverb::Reverb;
 use crate::control::hold::{HoldControl, UI_TICKS};
 use crate::control::knobs::{subdivision_index, KnobTargets};
 use crate::control::reverse::ReverseControl;
+use crate::idioms::elapsed;
 use crate::rom::{f2i, i_div, i_mod, u2f};
 use crate::voice::{GrainEngine, Launcher};
 use crate::{Subdivision, BLOCK};
@@ -24,7 +25,7 @@ use crate::{Subdivision, BLOCK};
 /// Samples per 1 ms timer tick.
 pub const TICK_SAMPLES: u32 = 48;
 /// The sample clock restarts at 0 once it passes this (30 minutes).
-pub const CLOCK_WRAP: u32 = 86_400_000;
+pub use crate::idioms::CLOCK_WRAP;
 /// Clock pulses per beat (the phase's resolution, as MIDI clock).
 pub const PULSES_PER_BEAT: i32 = 24;
 /// The phase wraps after this many pulses (16 beats).
@@ -82,18 +83,6 @@ pub fn divider(sub: u8) -> i32 {
 /// The beat period in samples for a host tempo: `bpm` clamped to [`MIN_BPM`]..[`MAX_BPM`].
 pub fn period_for_bpm(bpm: f64) -> u32 {
     (SAMPLES_PER_MINUTE / bpm.clamp(MIN_BPM, MAX_BPM)).round() as u32
-}
-
-/// `clock - t` wrapped into the clock's range (the firmware's elapsed-time idiom).
-fn elapsed(clock: u32, t: u32) -> i32 {
-    let d = (clock as i32).wrapping_sub(t as i32);
-    if d < 0 {
-        d.wrapping_add(CLOCK_WRAP as i32)
-    } else if d > CLOCK_WRAP as i32 - 1 {
-        d - CLOCK_WRAP as i32
-    } else {
-        d
-    }
 }
 
 /// The sample clock, the tempo and the step clock (firmware fields in brackets; app =
@@ -420,13 +409,13 @@ impl ReverbSequence {
                 }
                 if self.phase == 1 {
                     reverb.fading_out = true;
-                } else if self.phase == 2 && elapsed(clock, self.since) > MODE_SETTLE {
+                } else if self.phase == 2 && elapsed(clock, self.since) as i32 > MODE_SETTLE {
                     self.phase = 0;
                     reverb.fade_in_pending = true;
                     self.since = clock;
                 }
                 if !reverb.fading_out {
-                    if reverb.fade_in_pending && elapsed(clock, self.since) > MODE_WAIT {
+                    if reverb.fade_in_pending && elapsed(clock, self.since) as i32 > MODE_WAIT {
                         reverb.fade_in(FADE_IN_MODE, gains);
                         if reverb.faded_in {
                             self.prev = 1;
@@ -852,12 +841,6 @@ mod tests {
         assert_eq!(period_for_bpm(300.0), 9600);
         assert_eq!(period_for_bpm(5.0), 144_000);
         assert_eq!(period_for_bpm(1000.0), 9600);
-    }
-
-    #[test]
-    fn elapsed_wraps() {
-        assert_eq!(elapsed(100, 40), 60);
-        assert_eq!(elapsed(10, CLOCK_WRAP - 6), 16);
     }
 
     #[test]

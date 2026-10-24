@@ -6,7 +6,7 @@
 //! app+offset.
 
 use crate::chain::envelope::Detector;
-use crate::control::tick::{Clock, LooperFlags, CLOCK_WRAP};
+use crate::control::tick::{Clock, LooperFlags};
 use crate::fixed::Fr32;
 use crate::rom::{f2u, f_to_fr32, fr32_to_f, i2f, sinf, u2f};
 use crate::voice::{GrainEngine, Rng};
@@ -582,18 +582,6 @@ impl PresetControl {
             LEVEL_DOWN,
         );
         self.level_glide
-    }
-}
-
-/// `clock - t` wrapped into the clock's range once (the firmware's elapsed-time idiom).
-pub fn elapsed(clock: u32, t: u32) -> u32 {
-    let d = clock.wrapping_sub(t) as i32;
-    if d < 0 {
-        d.wrapping_add(CLOCK_WRAP as i32) as u32
-    } else if d > CLOCK_WRAP as i32 - 1 {
-        d.wrapping_sub(CLOCK_WRAP as i32) as u32
-    } else {
-        d as u32
     }
 }
 

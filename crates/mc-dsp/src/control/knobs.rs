@@ -10,6 +10,7 @@
 
 use crate::chain::gains::Gains;
 use crate::controls::{ControlState, ReverbMode, Subdivision};
+use crate::idioms::below_zero;
 use crate::rom::{f2i, i2f};
 
 /// Which targets the last [`KnobLayer::apply`] recomputed: the consumer calls the matching
@@ -179,13 +180,6 @@ impl KnobLayer {
         );
         out.changed = ch;
     }
-}
-
-/// The firmware's inline "is negative" test on a float's bit pattern (sign set, below or at
-/// `-inf`, not `-0`): negative NaNs and `-0.0` do not count.
-fn below_zero(x: f32) -> bool {
-    let b = x.to_bits() as i32;
-    b <= 0xFF80_0000_u32 as i32 && b != i32::MIN
 }
 
 /// `x` clamped to 0..1 the firmware's way: negative → 0, above 1 → 1, NaN and `-0.0` kept.
