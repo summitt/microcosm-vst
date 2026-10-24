@@ -806,7 +806,7 @@ impl Engine for MicrocosmEngine {
             loop_pos_s: 0.0,
             loop_len_s: 0.0,
             hold: self.clock.hold.on,
-            reverse: self.clock.reverse.on,
+            reverse: self.layer.control.reverse,
         }
     }
 }

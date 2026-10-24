@@ -1175,7 +1175,6 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
         led: decode_hold_led(&read),
     };
     c.reverse = mc_dsp::control::reverse::ReverseControl {
-        on: flag(app[0x47D0]),
         led: decode_reverse_led(&read),
     };
     c.ui_ticks = w(UI_TICKS) as u32;
@@ -1587,7 +1586,7 @@ pub fn decode_engine(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::MicrocosmE
         ][usize::from(clock.reverb.requested)],
         preset: PresetId(layer.loaded as u8),
         hold: clock.hold.on,
-        reverse: clock.reverse.on,
+        reverse: layer.control.reverse,
         ..mc_dsp::ControlState::default()
     };
     let knobs = KnobTargets {

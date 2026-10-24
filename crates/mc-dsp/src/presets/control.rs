@@ -352,7 +352,8 @@ pub struct PresetControl {
     pub level_glide: f32,
     pub level_glide_target: f32,
     pub looper_level: LooperLevel,
-    /// Reverse is on [byte app+0x47D0].
+    /// Reverse is on [byte app+0x47D0]: the flag's one copy, which `EngineStatus::reverse`
+    /// reports. Its writer is the setter `ReverseControl::set` (CC 47).
     pub reverse: bool,
     /// A footswitch-menu flag the step code tests [app+0x4B3C] (0 in play).
     pub menu_flag: i32,

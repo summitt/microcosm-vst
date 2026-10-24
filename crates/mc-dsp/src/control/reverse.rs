@@ -1,8 +1,8 @@
 //! Reverse at the application level (re/findings/hold-reverse-survey.md §2): the flag
 //! app+0x47D0, its setter FUN_080DB372 and the Reverse LED.
 //!
-//! The setter stores the flag, which MOSAIC's per-tick callback re-applies to every voice
-//! ([`crate::presets::PresetControl::reverse`]), and sets every voice's requested direction at
+//! The setter stores the flag ([`crate::presets::PresetControl::reverse`], its one owner), which
+//! MOSAIC's per-tick callback re-applies to every voice, and sets every voice's requested direction at
 //! once ([`GrainEngine::set_direction_all`]). A voice latches the direction when its next grain
 //! starts, so a grain already playing keeps its own.
 //!
@@ -15,21 +15,19 @@ use crate::idioms::elapsed;
 use crate::presets::ProgramLayer;
 use crate::voice::GrainEngine;
 
-/// Reverse as the application object holds it, with its LED.
+/// Reverse's setter and its LED. The flag itself, app+0x47D0, has one owner:
+/// [`crate::presets::PresetControl::reverse`], which MOSAIC re-applies every tick and
+/// [`crate::EngineStatus::reverse`] reports; [`Self::set`] is its only writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReverseControl {
-    /// Reverse is on [byte app+0x47D0]. The same byte as
-    /// [`crate::presets::PresetControl::reverse`], which MOSAIC reads; [`Self::set`] writes both.
-    pub on: bool,
     /// The Reverse LED's animation, as far as it decides which LED handler runs.
     pub led: ReverseLed,
 }
 
 impl ReverseControl {
-    /// The power-on state (app+0x47D0 = 0; the LED is off).
+    /// The power-on state (the LED is off; app+0x47D0 = 0 is `PresetControl::new`'s).
     pub const fn new() -> Self {
         Self {
-            on: false,
             led: ReverseLed::new(),
         }
     }
@@ -45,7 +43,6 @@ impl ReverseControl {
         presets: &mut ProgramLayer,
         clock: u32,
     ) {
-        self.on = on;
         presets.control.reverse = on;
         engine.set_direction_all(u32::from(on));
         self.led.start(clock);
@@ -161,7 +158,7 @@ mod tests {
         let mut r = ReverseControl::new();
         e.voices[3].dir_req = 0;
         r.set(true, &mut e, &mut layer, 500);
-        assert!(r.on && layer.control.reverse);
+        assert!(layer.control.reverse);
         assert!(e.voices.iter().all(|v| v.dir_req == 1));
         assert!(
             e.voices.iter().all(|v| v.dir == 0),
@@ -169,7 +166,7 @@ mod tests {
         );
         assert!(r.led.start_pending && r.led.requested_at == 500);
         r.set(false, &mut e, &mut layer, 600);
-        assert!(!r.on && !layer.control.reverse);
+        assert!(!layer.control.reverse);
         assert!(e.voices.iter().all(|v| v.dir_req == 0));
     }
 

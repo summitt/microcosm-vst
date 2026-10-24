@@ -248,12 +248,13 @@ while bypassed). The CC 47 handler (0x080DE518–0x080DE520) passes `on = (data2
 
 Port (`ReverseControl::set(on, engine, presets, clock)`, `control/reverse.rs`):
 ```
-on_flag = on; presets.control.reverse = on   // both are app+0x47D0
+presets.control.reverse = on                 // app+0x47D0
 engine.set_direction_all(on as u32)          // every voice's +0x370
 led.start(clock)                             // FUN_080C170E: start pending, +0x50 = clock
 ```
-`ReverseControl::on` and `PresetControl::reverse` are the one byte app+0x47D0; the setter is the
-only writer of either, so they cannot differ (the parity test asserts both every block). The
+`PresetControl::reverse` is the one copy of app+0x47D0 (Task 5: `ReverseControl::on`, a second
+copy, was removed). MOSAIC's per-tick callback and `status().reverse` both read it, and the
+setter is its only writer. The
 `quiet` path (user-preset loads) is not modelled. `ReverseControl` lives in
 `ControlClock::reverse`, beside `ControlClock::hold`, because the UI update needs both LEDs.
 
@@ -351,7 +352,12 @@ if +0x15 is set (or the group is ≥ 0x10). So:
   makes no draw until the Reverse LED stops. A variant change seen meanwhile draws at the first
   enabled step.
 - Hold engaged while the Reverse LED runs (Hold's is newer): the Hold LED draws as usual.
-- Equal start clocks: the Reverse LED (earlier in the list) wins.
+- Equal start clocks: the Reverse LED (earlier in the list) wins. Firmware-proven by
+  `hold_and_reverse_in_one_block_match_firmware` (Task 5): CC 48 and CC 47 between the same two
+  blocks, in both orders, start both animations at the same clock, and the Hold LED makes no
+  draw while the Reverse LED runs. With the tie given to Hold (`rival <= requested_at`), it
+  fails at `CC 48, CC 47 on, block 214: the random generator differs: 1 draw in Rust, 0 in the
+  firmware`.
 
 Port: `ReverseLed::ui_update(clock)` takes a pending start, then a pending stop, and returns
 the start clock while it runs (0 otherwise), before its own step. `HoldLed::ui_update(clock,
@@ -391,9 +397,13 @@ against `status().reverse` and `PresetControl::reverse`:
   With the pre-emption removed from the port (rival forced to 0) the run fails at `held,
   reversed, block 29: the random generator differs: 1 draw in Rust, 0 in the firmware`.
 - `reverse_setter_matches_firmware`: FUN_080DB372(app, on, 0) by `Machine::call`. It covers
-  `on` and the prior state in {0, 1}, two mixed patterns of requested (+0x370) and latched
-  (+0x374) directions, and 8 clocks, each after 50 noise blocks (64 calls). It checks
-  app+0x47D0, every voice's +0x370, the Reverse LED and every grain-engine field.
+  `on` and the prior state in {0, 1}, two complementary patterns of requested (+0x370) and
+  latched (+0x374) directions (0x5A5 and 0xA5A, Task 5: every voice is driven 0 → 1 and 1 → 0,
+  asserted), and 8 clocks, each after 50 noise blocks (64 calls; all 64 have both playing and
+  idle voices, asserted). It checks app+0x47D0, every voice's +0x370, the Reverse LED and
+  every grain-engine field.
+- `hold_and_reverse_in_one_block_match_firmware` (Task 5): Hold and Reverse on, then off,
+  between the same two blocks, CC 48 first and then CC 47 first (the equal-clock tie above).
 - `leds_power_on_match_a_cold_boot`: `boot::boot` against `MicrocosmEngine::new()` after the
   same boot blocks, then each block through CC 102, the power-up load of MOSAIC A and 3000
   blocks more. It checks both LEDs (including 0x119037F0 and UI+0x80) and app+0x47D0. All are

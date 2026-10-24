@@ -27,6 +27,9 @@
 //!   grains play, during preset loads, with Program Changes A→B→C→D while on, and combined
 //!   with Hold in both orders (the Reverse LED pre-empts the Hold LED's draws, and the other way
 //!   round). Grains start in each direction under each preset (counted from firmware state).
+//! - `hold_and_reverse_in_one_block_match_firmware`: CC 48 and CC 47 between the same two
+//!   blocks, in both orders, on and off: the two LED animations tie, and the Reverse LED takes
+//!   the Hold LED's draws.
 //! - `reverse_setter_matches_firmware`: FUN_080DB372 by direct call, with the voices' requested
 //!   and latched directions mixed: app+0x47D0, every voice's +0x370, the Reverse LED and every
 //!   grain-engine field.
@@ -901,10 +904,69 @@ fn reverse_matches_firmware_across_mosaic() {
     );
 }
 
+/// Hold and Reverse changed between the same two blocks (a host automating both at once), in
+/// both CC orders: CC 48 then CC 47, and CC 47 then CC 48, on and later off. Both LED
+/// animations then start at the same clock, and the port gives the tie to the Reverse LED
+/// (survey §2.5: the strict compare in list order), so the Hold LED's steps make no draw while
+/// the Reverse LED runs. Every block is bit-exact (`Run::block`), the random generator
+/// included.
+#[test]
+fn hold_and_reverse_in_one_block_match_firmware() {
+    let mut r = mosaic_8x_full();
+    let mut seed = 0x4E7E_0003;
+    for b in 0..1200 {
+        let input = burst(b, 200, 100, &mut seed);
+        r.block(&input, &format!("before, block {b}"));
+    }
+    for hold_first in [true, false] {
+        let order = if hold_first {
+            "CC 48, CC 47"
+        } else {
+            "CC 47, CC 48"
+        };
+        assert!(r.fw.active_voices > 0, "{order}: no voice playing");
+        for on in [true, false] {
+            if hold_first {
+                r.set_hold(on);
+                r.set_reverse(on);
+            } else {
+                r.set_reverse(on);
+                r.set_hold(on);
+            }
+            let preempted = r.seen.hold_led_preempted;
+            let phase = if on { "on" } else { "off" };
+            for b in 0..3600 {
+                let input = burst(b, 600, 150, &mut seed);
+                r.block(&input, &format!("{order} {phase}, block {b}"));
+                if b == 0 && on {
+                    let (h, v) = (&r.e.clock.hold.led, &r.e.clock.reverse.led);
+                    assert_eq!(
+                        h.requested_at, v.requested_at,
+                        "{order}: both animations start at the same clock"
+                    );
+                }
+            }
+            if on {
+                assert!(
+                    r.seen.hold_led_preempted - preempted > 2000,
+                    "{order}: the Reverse LED did not take the tie: {:?}",
+                    r.seen
+                );
+            }
+            assert_eq!(
+                (r.e.status().hold, r.e.status().reverse),
+                (on, on),
+                "{order}"
+            );
+        }
+    }
+}
+
 /// FUN_080DB372(app, on, 0) for `on` and the prior state in {0, 1}, with the voices' requested
-/// and latched directions in two mixed patterns and the voices in the states 50 blocks of
+/// and latched directions in two complementary patterns (0x5A5 and 0xA5A, so every voice's
+/// +0x370 is driven both ways: 0 → 1 and 1 → 0) and the voices in the states 50 blocks of
 /// noise leave, at 8 clocks: app+0x47D0, every voice's +0x370 (and every other grain-engine
-/// field), and the Reverse LED.
+/// field), and the Reverse LED. Some calls have both playing and idle voices (asserted).
 #[test]
 fn reverse_setter_matches_firmware() {
     let mut m = mosaic_a();
@@ -923,11 +985,15 @@ fn reverse_setter_matches_firmware() {
     ];
     let voice = |k: u32| ENGINE + 0x1F0 + 0x748 * k;
     let mut n = 0;
+    // Per voice: requested direction changes 0 → 1 and 1 → 0 the firmware made.
+    let mut driven = [[0usize; 2]; 12];
+    // Calls with some voices playing and some idle.
+    let mut mixed = 0;
     for &clock in &clocks {
         for _ in 0..50 {
             audio::process_block(&mut m, &noise_block(&mut seed)).unwrap();
         }
-        for pattern in [0x5A5u32, 0xC3A] {
+        for pattern in [0x5A5u32, 0xA5A] {
             for prior in [false, true] {
                 for on in [false, true] {
                     m.write_u32(CLOCK, clock.wrapping_sub(2000) % CLOCK_WRAP);
@@ -942,11 +1008,12 @@ fn reverse_setter_matches_firmware() {
                     read_engine(&m, &mut rust);
                     let mut layer: ProgramLayer = decode_program_layer(|a, n| m.read_bytes(a, n));
                     let mut c = ReverseControl {
-                        on: flag(m.read_u8(REVERSE_FLAG)),
                         led: decode_reverse_led(|a, n| m.read_bytes(a, n)),
                     };
-                    assert_eq!((c.on, layer.control.reverse), (prior, prior));
+                    assert_eq!(flag(m.read_u8(REVERSE_FLAG)), prior);
+                    assert_eq!(layer.control.reverse, prior);
                     let active = rust.voices.iter().filter(|v| v.active != 0).count();
+                    mixed += usize::from(0 < active && active < 12);
                     m.call(SET_REVERSE_APP, &[APP, u32::from(on), 0], CALL_BUDGET)
                         .unwrap();
                     c.set(on, &mut rust, &mut layer, clock);
@@ -955,13 +1022,13 @@ fn reverse_setter_matches_firmware() {
                         "clock {clock}, pattern {pattern:#x}, prior {prior}, on {on}, {active} active"
                     );
                     let fw_on = flag(m.read_u8(REVERSE_FLAG));
-                    assert_eq!(
-                        (c.on, layer.control.reverse),
-                        (fw_on, fw_on),
-                        "{at}: app+0x47D0"
-                    );
+                    assert_eq!(layer.control.reverse, fw_on, "{at}: app+0x47D0");
                     for k in 0..12 {
                         let req = m.read_u32(voice(k) + 0x370);
+                        let was = pattern >> k & 1;
+                        if was != req {
+                            driven[k as usize][req as usize] += 1;
+                        }
                         assert_eq!(
                             rust.voices[k as usize].dir_req, req,
                             "{at}: voice {k} +0x370"
@@ -982,6 +1049,12 @@ fn reverse_setter_matches_firmware() {
         }
     }
     assert_eq!(n, 64);
+    assert!(
+        driven.iter().all(|d| d[0] > 0 && d[1] > 0),
+        "every voice driven both ways: {driven:?}"
+    );
+    assert!(mixed > 0, "no call had playing and idle voices");
+    eprintln!("calls with playing and idle voices: {mixed} of {n}");
 }
 
 /// The Hold and Reverse LEDs' power-on state (both off, no variant shown) is the firmware's:
