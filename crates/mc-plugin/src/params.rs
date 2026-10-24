@@ -154,7 +154,16 @@ pub struct MicrocosmParams {
 
 impl Default for MicrocosmParams {
     fn default() -> Self {
-        let d = ControlState::default();
+        Self::with_values(ControlState::default())
+    }
+}
+
+impl MicrocosmParams {
+    /// The params holding the control values `d`, as a host's state load leaves them before
+    /// `initialize` (for tests, which cannot set params: nih-plug's setters are crate-private).
+    /// `d` is also each param's default; `bypass` is off.
+    #[doc(hidden)]
+    pub fn with_values(d: ControlState) -> Self {
         // The looper-speed display depends on the stepped switch; share it by atomic.
         let stepped = Arc::new(AtomicBool::new(d.looper_speed_stepped));
         let stepped_cb = stepped.clone();

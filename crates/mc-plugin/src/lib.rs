@@ -42,11 +42,23 @@ pub struct Microcosm {
     keep_engine_on_reset: bool,
     /// The `bypass` param at the last buffer: its rising edge releases Hold.
     bypass_seen: bool,
+    /// The `hold` param at the last buffer: its rising edge while bypassed is released at once
+    /// (the pedal drops a Hold request while bypassed). Seeded off, like the booted engine.
+    hold_seen: bool,
 }
 
 impl Default for Microcosm {
     fn default() -> Self {
-        let params = Arc::new(MicrocosmParams::default());
+        Self::with_params(MicrocosmParams::default())
+    }
+}
+
+impl Microcosm {
+    /// The plugin on `params` (for tests: a session's restored values, see
+    /// [`MicrocosmParams::with_values`]).
+    #[doc(hidden)]
+    pub fn with_params(params: MicrocosmParams) -> Self {
+        let params = Arc::new(params);
         let presets = PresetSession::new(params.controls().preset);
         Self {
             params,
@@ -60,11 +72,10 @@ impl Default for Microcosm {
             host_rate: 48_000.0,
             keep_engine_on_reset: false,
             bypass_seen: false,
+            hold_seen: false,
         }
     }
-}
 
-impl Microcosm {
     /// The engine, once `initialize` has built it.
     pub fn engine(&self) -> Option<&PluginEngine> {
         self.engine.as_ref()
@@ -141,7 +152,14 @@ impl Microcosm {
         if bypass && !self.bypass_seen {
             actions.insert(Actions::HOLD_RELEASE);
         }
+        // While bypassed the pedal drops a Hold request (its gate app+0x66C is off). The plugin's
+        // engine stays engaged, so the request's edge engages it and the release undoes it in
+        // the same gap; the editor then turns the param off.
+        if bypass && knobs.hold && !self.hold_seen {
+            actions.insert(Actions::HOLD_RELEASE);
+        }
         self.bypass_seen = bypass;
+        self.hold_seen = knobs.hold;
         let (input_gain, output_gain) = self.params.trim_gains();
         let settings = AdapterSettings {
             input_gain,
@@ -168,12 +186,14 @@ impl Microcosm {
         }
 
         let adapter = engine.adapter();
+        // The Hold the engine last applied: a host buffer shorter than an engine block may run
+        // no block, and then the status does not reflect this buffer's `controls` yet.
         self.shared.status.store_from(
             &adapter.last_context(),
             &adapter.status(),
             adapter.latency_host_samples(),
             self.presets.overridden_mask(),
-            controls.hold,
+            adapter.engine().controls.hold,
         );
     }
 }
@@ -245,6 +265,8 @@ impl Plugin for Microcosm {
         // (it reloads only if the preset param differs from the one the session applied).
         self.edges.seed_from(&self.params);
         self.bypass_seen = self.params.bypass.value();
+        // Off: the engine may be (re)booted, and then sees a restored Hold as an edge.
+        self.hold_seen = false;
         let knobs = self.params.controls();
         let store = self
             .params
@@ -270,6 +292,8 @@ impl Plugin for Microcosm {
         // Hosts reset on every processing restart: keep the loaded preset and knob overrides.
         self.edges.seed_from(&self.params);
         self.bypass_seen = self.params.bypass.value();
+        // Off: the spare swapped in sees a held param as an edge.
+        self.hold_seen = false;
         self.presets.reset();
     }
 

@@ -457,8 +457,8 @@ fn copy_releases_hold() {
         sync_from_status(&status(&plugin), true),
         Some((ToggleTarget::Hold, false))
     );
-    // A save is not a copy: it keeps Hold.
     reengage_after_release(&mut plugin, &mut noise);
+    // A save is not a copy: it keeps Hold.
     plugin
         .shared()
         .commands
@@ -493,14 +493,21 @@ fn user_slot_load_keeps_hold() {
 }
 
 /// Review Focus 5: a session saved with Hold on engages Hold once the plugin plays, on the
-/// freshly booted engine, capturing new input.
+/// freshly booted engine, capturing new input. The state load sets the params before
+/// `initialize` and `reset` (their trigger seeding and preset restore run with `hold` on), and
+/// each buffer reads `MicrocosmParams::controls()`, as `process` does.
 #[test]
 fn restored_hold_engages_after_boot() {
     let mut noise = Noise(0x401D_5E55);
-    let mut plugin = active();
+    let restored = mc_plugin::params::MicrocosmParams::with_values(held());
+    let mut plugin = Microcosm::with_params(restored);
+    initialize(&mut plugin, 48_000.0, BUF as u32);
+    plugin.reset();
+    let knobs = plugin.plugin_params().controls();
+    assert!(knobs.hold, "the restored params hold Hold on");
     let booted = plugin.engine().unwrap().adapter().engine().clock.clock.sample_clock;
     assert!(!status(&plugin).hold, "the boot engaged Hold");
-    let out = feed(&mut plugin, &held(), false, 1.0, &mut noise, true);
+    let out = feed(&mut plugin, &knobs, false, 1.0, &mut noise, true);
     assert!(status(&plugin).hold, "the restored Hold did not engage");
     assert!(out.iter().all(|x| x.is_finite()), "non-finite output");
     let e = plugin.engine().unwrap().adapter().engine();
@@ -510,6 +517,45 @@ fn restored_hold_engages_after_boot() {
         engaged_at == booted,
         "engaged at {engaged_at}, booted at {booted}"
     );
+}
+
+/// The pedal drops a Hold request while bypassed (its gate app+0x66C is off): the plugin
+/// releases it in the same gap, the HOLD light stays off, and after the bypass the editor's
+/// sync turns the param off.
+#[test]
+fn hold_request_while_bypassed_is_dropped() {
+    let mut noise = Noise(0x401D_D20B);
+    let mut plugin = active();
+    feed(&mut plugin, &ControlState::default(), false, 1.0, &mut noise, true);
+    feed(&mut plugin, &ControlState::default(), true, 0.5, &mut noise, true);
+    for _ in 0..20 {
+        feed(&mut plugin, &held(), true, 0.02, &mut noise, true);
+        assert!(!status(&plugin).hold, "Hold engaged while bypassed");
+    }
+    feed(&mut plugin, &held(), false, 0.5, &mut noise, true);
+    assert!(!status(&plugin).hold, "the un-bypass engaged the dropped Hold");
+    assert_eq!(
+        sync_from_status(&status(&plugin), true),
+        Some((ToggleTarget::Hold, false))
+    );
+    reengage_after_release(&mut plugin, &mut noise);
+}
+
+/// A host buffer shorter than an engine block runs no block: the status published after it
+/// must not claim the engine was given the new `hold` (the editor would undo the click).
+#[test]
+fn hold_sent_follows_the_engine_blocks() {
+    let mut plugin = active();
+    let buf = |plugin: &mut Microcosm, c: &ControlState| {
+        let (mut l, mut r) = ([0.0f32; 8], [0.0f32; 8]);
+        plugin.process_channels(&mut l, &mut r, &STOPPED, c, false);
+        plugin.shared().status.load()
+    };
+    let s = buf(&mut plugin, &held());
+    assert!(!s.hold_sent && !s.hold, "no engine block ran: {s:?}");
+    assert_eq!(mc_plugin::editor::panel::HoldSync::default().step(&s, true), None);
+    let s = buf(&mut plugin, &held());
+    assert!(s.hold_sent && s.hold, "the second half block completes a block: {s:?}");
 }
 
 #[test]

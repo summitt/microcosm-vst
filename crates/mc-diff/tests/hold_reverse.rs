@@ -1164,6 +1164,7 @@ fn copy_while_held_matches_firmware() {
     r.set_hold(true);
     play(&mut r, 1200, &mut seed, "held after the copy");
     assert!(r.e.status().hold, "Hold did not engage again");
+    r.check_record("held after the copy");
 }
 
 /// Carried Task 4 item: Reverse has no engage gate. A cold boot (its pot scan done, not yet
