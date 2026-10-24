@@ -32,6 +32,17 @@ What `MicrocosmEngine::process_words` does, in the firmware's order (the plugin 
    So within one block a preset change comes before a subdivision change, as a MIDI PC sent
    before the Time CC (the order matters for the change's request time, `app+0x1C`, which
    the subdivision change resets to the sample clock).
+   **A Program Change and a CC 10 (Time) in the same block shift the preset load by at most
+   one 1 ms tick.** The PC's request time (app+0x330) is app+0x1C. With the PC first (the
+   port's order), that is the clock of the last tick. With the Time CC first, the subdivision
+   setter FUN_080DA472 has already set app+0x1C to the current sample clock, which is less than
+   48 samples later. The pending check (FUN_080DED5C, `app+0x1C - request_time > 12000`, at
+   each tick) then fires at the same tick or the next one, so the load starts at most one tick
+   (48 samples) later than in the port. Nothing else changes. The plugin hits this case when
+   both change in one block: a USER preset recall (the stored knobs, Time among them, and the
+   preset, `MicrocosmEngine::apply_controls`), a state load (`setState` restores every
+   parameter at once), and host automation of Time and the preset at the same moment. The
+   proofs send the PC and the Time CC in separate gaps.
 3. **Main block process FUN_11A02F48** (below).
 4. The envelope follower's level → `ProgramLayer::onset_level`; `ControlClock::block` (the
    1 ms tick when the clock is a multiple of 48, with the program layer at its places).

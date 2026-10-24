@@ -265,7 +265,7 @@ fn check_modules(m: &Machine, e: &mut MicrocosmEngine, at: &str) {
                 l.request_time,
                 l.reload,
                 l.enabled,
-                l.hold_off_on_load
+                l.normal_mode_ready
             )
         ),
         format!(
@@ -281,7 +281,7 @@ fn check_modules(m: &Machine, e: &mut MicrocosmEngine, at: &str) {
                 fl.request_time,
                 fl.reload,
                 fl.enabled,
-                fl.hold_off_on_load
+                fl.normal_mode_ready
             )
         ),
     );

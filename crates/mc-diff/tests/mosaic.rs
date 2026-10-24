@@ -271,7 +271,7 @@ fn assert_layer_eq(at: &str, rust: &mut ProgramLayer, fw: &mut ProgramLayer) {
             l.request_time,
             l.reload,
             l.enabled,
-            l.hold_off_on_load,
+            l.normal_mode_ready,
         )
     };
     assert_same("layer", at, &scalars(rust), &scalars(fw));

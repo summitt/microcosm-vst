@@ -79,7 +79,7 @@ happens unless `idx != app+0x240` or reload (app+0x334 == 1). Then, in order:
 11. audio-object band filters obj+0x1700 / +0x173C: bypass and bandwidth 1.0 (Task 15);
 12. transitions to/from a user preset (idx ≥ 44): not modelled (factory presets only);
 13. app+0x240 = idx; factory: app+0x244/+0x248 = (idx / 4, idx % 4), app+0x23D = 0; UI; **if
-    app+0xBB5 == 1 and Hold is off: FUN_080D7BE0(app, 0)** → app+0x58 = 0 and the engine's Hold
+    app+0xBB5 (`normal_mode_ready`, the normal-mode-initialised flag) == 1 and Hold is off: FUN_080D7BE0(app, 0)** → app+0x58 = 0 and the engine's Hold
     setter FUN_080BB59A(engine, 0) (§6); looper+700 = 0 (Plan 6); FUN_080E0640(P, effect,
     variant): if `idx < count - 1` (44): P+4 (`selected`, app+0x310) = idx, P+5 (`apply_pending`,
     app+0x311) = 1 — the step clock reads the new descriptor's step count from now on
@@ -306,15 +306,17 @@ reverse b+0x47D0, menu_flag +0x4B3C.
 
 **ProgramLayer**: loaded +0x240, selected b+0x310, apply_pending b+0x311, callback (+0xB8C:
 0x8C048D82 … 0x8C049076 → presets 20–23), change_pending b+0x335, pending +0x324, requested
-+0x32C, request_time +0x330, reload b+0x334, enabled b+0x322, hold_off_on_load b+0xBB5,
++0x32C, request_time +0x330, reload b+0x334, enabled b+0x322, normal_mode_ready b+0xBB5,
 onset_level (input: 0x08004ED8).
 
 **Power-on** (the application constructor FUN_080DB666 and FUN_080C065E / FUN_080C0EFC):
 `PresetControl::new()` — max 7.67e-5 (0x38A0E64B), threshold 1.0, rearmed, factor 0.66, trigger
 level 0.3, hold-off 150 ms, smoothing 0.084, detector 100 / 100, envelopes mode 1 (segments 100),
 LFOs mode 4 depth 1, internal clock, step multiplier 1. `ProgramLayer::new()` — nothing loaded
-(app+0x240 = 0, P zeroed, no callback), `enabled`, `hold_off_on_load` (a saved setting; 1 in
-the fixtures). The firmware's start-up mode tick then calls MOSAIC A's apply directly (not
+(app+0x240 = 0, P zeroed, no callback), `enabled`, `normal_mode_ready` (app+0xBB5, the
+normal-mode-initialised flag, not a saved setting: 0 in the constructor at 0x080DBCF4, 1 from
+the end of the first normal-mode entry FUN_080DE74E at 0x080DEA50, so 1 for the rest of the run;
+the port starts it at 1; re/findings/hold-reverse-survey.md §0). The firmware's start-up mode tick then calls MOSAIC A's apply directly (not
 modelled; Task 15 loads preset 20 through `request`).
 
 ## 9. The program layer's interface (final; R17, R19)

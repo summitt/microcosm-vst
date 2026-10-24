@@ -75,9 +75,12 @@ pub struct ProgramLayer {
     pub reload: bool,
     /// The per-tick apply is enabled [byte app+0x322] (1 after the boot).
     pub enabled: bool,
-    /// Loading a factory preset while Hold is off calls the engine's Hold setter with "off"
-    /// again (FUN_080D7BE0(app, 0)) [byte app+0xBB5, a setting; 1 in the fixtures].
-    pub hold_off_on_load: bool,
+    /// The normal mode has been initialised [byte app+0xBB5]: 0 in the application
+    /// constructor, 1 from the end of the first normal-mode entry FUN_080DE74E (0x080DEA50)
+    /// on, so 1 for the rest of the run (the port starts at 1). Not a saved setting. While it
+    /// is set, loading a factory preset with Hold off calls the Hold setter with "off" again
+    /// (FUN_080D7BE0(app, 0)).
+    pub normal_mode_ready: bool,
     /// A preset load ran FUN_080DCE78's step 11 (the audio object's band filters obj+0x1700
     /// and +0x173C bypassed, bandwidth 1.0), which the engine applies before its next block
     /// (the filters are the chain's); not a firmware field.
@@ -112,7 +115,7 @@ impl ProgramLayer {
             request_time: 0,
             reload: false,
             enabled: true,
-            hold_off_on_load: true,
+            normal_mode_ready: true,
             chain_filters_reset: false,
             programs,
         }
@@ -209,7 +212,7 @@ impl ProgramLayer {
         self.chain_filters_reset = true;
         self.loaded = idx;
         if idx < u32::from(FACTORY_COUNT) {
-            if self.hold_off_on_load && !c.hold.on {
+            if self.normal_mode_ready && !c.hold.on {
                 // FUN_080D7BE0(app, 0): the engine's Hold off and the LED's stop.
                 c.hold.release(e, c.clock.sample_clock);
             }

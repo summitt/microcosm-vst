@@ -1429,7 +1429,7 @@ pub fn decode_program_layer(read: impl Fn(u32, usize) -> Vec<u8>) -> ProgramLaye
     l.request_time = word(&app, 0x330) as u32;
     l.reload = flag_byte(app[0x334]);
     l.enabled = flag_byte(app[0x322]);
-    l.hold_off_on_load = flag_byte(read(APP + 0xBB5, 1)[0]);
+    l.normal_mode_ready = flag_byte(read(APP + 0xBB5, 1)[0]);
     let m = l.mosaic_mut();
     m.state = decode_mosaic(&read);
     if let Some(p) = l.callback {

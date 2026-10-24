@@ -101,7 +101,7 @@ Wiring (`MicrocosmEngine`):
   dropped only while bypassed (Task 6) or by a `ControlState` given during the boot blocks, e.g.
   a restored session (§7 Q4; Task 6 makes the plugin follow `status()`).
 - Preset loads: the factory branch's release runs only while Hold is off
-  (`ProgramLayer::select`, `hold_off_on_load && !hold`; checked against FUN_080DCE78
+  (`ProgramLayer::select`, `normal_mode_ready && !hold`; checked against FUN_080DCE78
   0x080DD5BE–0x080DD5D2: `if app+0xBB5 == 1 && app+0x58 == 0: FUN_080D7BE0(app, 0)`). Task 3
   routes it through `HoldControl::release` (`LayerClock::hold` is now `&mut HoldControl`), so
   the load also stops the LED (a pending stop the next UI update consumes), as the firmware's
@@ -119,7 +119,7 @@ Wiring (`MicrocosmEngine`):
 | FUN_080DEA88, switch 2, event 3 (release), mode 4, style 1 | momentary release | 0 | plugin gesture only |
 | FUN_080DBEEC (engage; CC 102 ≥ 64, footswitch 1) | if app+0x58 == 1 | 0 (R0 still app, 0x080DBF06) [O] | **ported** (Task 3): `MicrocosmEngine::engage` calls `HoldControl::release` when Hold is on. Unreachable today (the engage runs only at the boot, when Hold cannot be on); Task 6's bypass/re-engage case proves it |
 | FUN_080DC198 (bypass; CC 102 < 64, footswitch 1) | always | 0 [O] | not ported (the plugin is never bypassed through the firmware path) |
-| FUN_080DCE78 (preset load), factory branch, step 13 | if app+0xBB5 == 1 and app+0x58 == 0 | 0 [O] | **ported** (`ProgramLayer::select`, `hold_off_on_load && !hold.on → HoldControl::release`, the full FUN_080D7BE0(app, 0) with the LED stop) |
+| FUN_080DCE78 (preset load), factory branch, step 13 | if app+0xBB5 == 1 and app+0x58 == 0 | 0 [O] | **ported** (`ProgramLayer::select`, `normal_mode_ready && !hold.on → HoldControl::release`, the full FUN_080D7BE0(app, 0) with the LED stop) |
 | FUN_080DCE78, user-slot branch (idx ≥ 44) | same condition | FUN_080BB59A(engine, 0) called **12 times** directly; app+0x58 and the LED are not touched [O] | not ported (user slots run no program) |
 | FUN_080D999A (CC 45 "copy preset"; selector long press, event 1, when app+0x4708 == 0) | always | 0 [O] | not ported (plugin copy/save) |
 | FUN_080D7D40 (looper-settings apply; from the config/user-preset loads) | if the looper is enabled (config byte 0 == 1) | 0. Otherwise it sets the footswitch mode app+0x678 = 4 (Hold) [O] | Plan 6 |
@@ -569,9 +569,10 @@ Reverse is small enough to share a task with Hold.
    event, 750 ms flag) and selector (650 ms). This is UI only, not bit-exact.
 7. The selector reverse toggle's gates app+0x6A4 (0x0800D460) and app+0x4708 (0x080114C4) are not
    identified (a menu or edit-state flag?). They matter only if the plugin models them.
-8. preset-mosaic.md calls app+0xBB5 `hold_off_on_load` and "a saved setting". It is the
-   normal-mode-initialised flag (§0). The port's field could be renamed. Its behaviour (always 1
-   after the first tick) is unchanged.
+8. **Settled (Task 5).** preset-mosaic.md called app+0xBB5 `hold_off_on_load` and "a saved
+   setting". It is the normal-mode-initialised flag (§0); the port's field, its decoder and the
+   notes now call it `normal_mode_ready`. Its behaviour (always 1 after the first tick) is
+   unchanged.
 
 ## 8. The Hold LED draws from the shared random generator
 

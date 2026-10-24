@@ -26,7 +26,9 @@ Order observed:
 3. Input: de-interleave from DMA buffer `0x11800590 + bank*0x80`, negate (codec polarity), clamp to ±`audio+0xD0`,
    `rom_vec_0401730c` block IIR on L/R (states 0x11902DC8/0x11902E68). Stereo/mono input mode `audio+0x50`
    (0 = copy L→R, 3 = zero R).
-4. Hold/"freeze" path: if `audio+0x91` set, clears buffers and returns.
+4. Mute path: if `audio+0x91` (the mute state; its request is `audio+0x90`, FUN_11A02450) is set, clears the
+   buffers and returns. This is not a Hold freeze: nothing on the Hold path sets it (re/findings/hold-reverse-survey.md
+   §0; engine.md §1.1 treats it as the muted branch).
 5. `FUN_11A06D34(audio+0x164C, in, audio+0xA4C)` — band filter (below) on the input, or the looper processes first
    when `audio+0xFE0` (pre-FX looper routing) and is summed in.
 6. Envelope follower on |x| with two one-pole stages, attack/release coefficient pairs at `audio+0x710/714/718` and
