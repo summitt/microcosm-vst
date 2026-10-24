@@ -559,3 +559,37 @@ fn hold_toggle_storm_stays_bounded() {
     eprintln!("toggle storm peak {peak}");
     assert!(peak <= CLAMP, "peak {peak} past the output clamp");
 }
+
+/// `Actions::HOLD_RELEASE` (the bypass's and the copy's release, Ruling P2) drops Hold after
+/// the block's control changes; an unchanged `ControlState::hold = true` does not engage it
+/// again, and only its next off→on edge does.
+#[test]
+fn hold_release_action_drops_hold_until_the_next_edge() {
+    let c = wet_only();
+    let mut e = booted(&c);
+    let mut noise = Noise(0x401D_0E1E);
+    let held = ControlState { hold: true, ..c };
+    let mut block = |e: &mut MicrocosmEngine, c: &ControlState, a: Actions| {
+        let mut io: [[f32; 2]; BLOCK] = std::array::from_fn(|_| {
+            let x = noise.next(0.5);
+            [x, x]
+        });
+        e.process_block(&mut io, &CTX, c, a);
+    };
+    block(&mut e, &held, Actions::empty());
+    assert!(e.status().hold && e.grain.hold == 1, "Hold not engaged");
+    block(&mut e, &held, Actions::HOLD_RELEASE);
+    assert!(!e.status().hold && e.grain.hold == 0, "the action did not release Hold");
+    assert!(!e.clock.hold.led.running || e.clock.hold.led.stop_pending, "the LED still blinks");
+    for _ in 0..100 {
+        block(&mut e, &held, Actions::empty());
+        assert!(!e.status().hold, "an unchanged hold = true engaged Hold again");
+    }
+    // A control change and the release in one block: the release comes after it.
+    block(&mut e, &c, Actions::empty());
+    block(&mut e, &held, Actions::HOLD_RELEASE);
+    assert!(!e.status().hold, "the release ran before the block's Hold change");
+    block(&mut e, &c, Actions::empty());
+    block(&mut e, &held, Actions::empty());
+    assert!(e.status().hold && e.grain.hold == 1, "off→on did not engage Hold again");
+}

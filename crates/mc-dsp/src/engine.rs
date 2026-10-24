@@ -27,6 +27,11 @@ impl Actions {
     pub const UNDO: Actions = Actions(1 << 7);
     pub const BURST_PRESS: Actions = Actions(1 << 8);
     pub const BURST_RELEASE: Actions = Actions(1 << 9);
+    /// Release the Hold sampler (FUN_080D7BE0(app, 0), as the firmware's bypass FUN_080DC198 and
+    /// "copy preset" FUN_080D999A call it), after the block's control changes. Always runs,
+    /// Hold on or off. `ControlState::hold` keeps its last value: Hold engages again only on
+    /// its next false→true edge.
+    pub const HOLD_RELEASE: Actions = Actions(1 << 10);
 
     pub fn empty() -> Actions {
         Actions(0)

@@ -387,6 +387,39 @@ impl MicrocosmEngine {
         controls: &ControlState,
     ) -> [[i32; 2]; BLOCK] {
         self.apply_controls(controls);
+        self.process_applied(words, ctx)
+    }
+
+    /// [`Self::process_words`] with the one-shot `actions` the engine models: after the control
+    /// changes (the gap between two blocks), [`Actions::HOLD_RELEASE`] releases Hold.
+    pub fn process_words_with(
+        &mut self,
+        words: &[[i32; 2]; BLOCK],
+        ctx: &BlockContext,
+        controls: &ControlState,
+        actions: Actions,
+    ) -> [[i32; 2]; BLOCK] {
+        self.apply_controls(controls);
+        if actions.contains(Actions::HOLD_RELEASE) {
+            self.release_hold();
+        }
+        self.process_applied(words, ctx)
+    }
+
+    /// FUN_080D7BE0(app, 0) at the clock between blocks, the call the firmware's bypass
+    /// FUN_080DC198 and "copy preset" FUN_080D999A make whether Hold is on or not. The last
+    /// applied `ControlState::hold` is kept: Hold engages again on its next off→on edge.
+    pub fn release_hold(&mut self) {
+        let clock = self.clock.clock.sample_clock;
+        self.clock.hold.release(&mut self.grain, clock);
+    }
+
+    /// [`Self::process_words`] once the controls are applied.
+    fn process_applied(
+        &mut self,
+        words: &[[i32; 2]; BLOCK],
+        ctx: &BlockContext,
+    ) -> [[i32; 2]; BLOCK] {
         self.clock.follow_host(ctx.tempo_bpm, ctx.beat, ctx.playing);
         let clock = if self.boot.scan_pots {
             // No subdivision before the first pot scan reads the Time knob.
@@ -785,11 +818,11 @@ impl Engine for MicrocosmEngine {
         io: &mut [[f32; 2]; BLOCK],
         ctx: &BlockContext,
         controls: &ControlState,
-        _actions: Actions,
+        actions: Actions,
     ) {
         let words: [[i32; 2]; BLOCK] =
             std::array::from_fn(|i| [f32_to_word(io[i][1]), f32_to_word(io[i][0])]);
-        let out = self.process_words(&words, ctx, controls);
+        let out = self.process_words_with(&words, ctx, controls, actions);
         for (o, w) in io.iter_mut().zip(&out) {
             *o = [word_to_f32(w[1]), word_to_f32(w[0])];
         }

@@ -35,6 +35,12 @@
 //!   grain-engine field.
 //! - `leds_power_on_match_a_cold_boot`: the Hold and Reverse LED state of a cold boot
 //!   (`boot::boot`) against `MicrocosmEngine::new()`, through the boot and the engage.
+//! - `engage_while_held_matches_firmware`: CC 102 = 127 while held runs the engage's Hold
+//!   release (FUN_080DBEEC), against `MicrocosmEngine::engage`; then Hold off and on again.
+//! - `copy_while_held_matches_firmware`: CC 45 (FUN_080D999A) while held against
+//!   `Actions::HOLD_RELEASE`.
+//! - `reverse_before_the_engage_matches_a_cold_boot`: CC 47 on a cold boot before its engage
+//!   (no engage gate), then through the engage and the power-up load.
 //!
 //! Debugging aid: `HOLD_TRACE=<label>` prints, for the blocks whose label contains it, the
 //! callers of every random draw the firmware makes (the draw counts in a generator mismatch say
@@ -103,6 +109,8 @@ struct Run {
     /// The firmware's grain engine after the last block.
     fw: Box<GrainEngine>,
     seen: Seen,
+    /// One-shot actions for the next Rust block (the firmware got their MIDI already).
+    actions: Actions,
 }
 
 /// What the run reached, counted from the firmware's state after each block (survey §3).
@@ -163,6 +171,7 @@ impl Run {
             c,
             fw,
             seen: Seen::default(),
+            actions: Actions::empty(),
         }
     }
 
@@ -220,8 +229,8 @@ impl Run {
         };
         let mut io: [[f32; 2]; BLOCK] =
             std::array::from_fn(|i| [word_to_f32(input[i][1] >> 8), word_to_f32(input[i][0] >> 8)]);
-        self.e
-            .process_block(&mut io, &CTX, &self.c, Actions::empty());
+        let actions = std::mem::replace(&mut self.actions, Actions::empty());
+        self.e.process_block(&mut io, &CTX, &self.c, actions);
         for (i, (r, f)) in io.iter().zip(&fw_out).enumerate() {
             let rw = [f32_to_word(r[1]), f32_to_word(r[0])];
             let fw = [f[0] >> 8, f[1] >> 8];
@@ -1101,5 +1110,110 @@ fn leds_power_on_match_a_cold_boot() {
         b += 1;
         assert!(b < 20_000, "the power-up load did not end");
     }
+    assert_eq!(midi::loaded_preset(&m).unwrap(), 20);
+}
+
+/// The engage's Hold release (FUN_080DBEEC: `if app+0x58 == 1: FUN_080D7BE0(app, 0)`, Task 3
+/// M1). CC 102 = 127 runs the engage on every message, engaged or not (FUN_080DE076, case
+/// 0x080DE53A); the Rust side calls `MicrocosmEngine::engage` in the same gap. (CC 102 off→on
+/// cannot reach the release: the bypass FUN_080DC198 releases Hold and clears app+0x66C, so
+/// the engage finds Hold off, and a CC 48 while bypassed is dropped.) Then Hold is turned off
+/// and on again (the param's edge after an engine-side release) and engages.
+#[test]
+fn engage_while_held_matches_firmware() {
+    let mut r = mosaic_8x_full();
+    let mut seed = 0x401D_E9A6;
+    play(&mut r, 600, &mut seed, "before Hold");
+    r.set_hold(true);
+    play(&mut r, 600, &mut seed, "held");
+    assert!(r.e.status().hold && r.fw.hold == 1, "Hold not engaged");
+    midi::cc(&mut r.m, 102, 127).unwrap();
+    r.e.engage();
+    play(&mut r, 1200, &mut seed, "engaged again");
+    assert!(!r.e.status().hold && r.fw.hold == 0, "the engage did not release Hold");
+    assert!(r.c.hold, "the release leaves the last applied hold on");
+    r.check_record("after the engage");
+    r.set_hold(false);
+    play(&mut r, 100, &mut seed, "Hold param off");
+    r.set_hold(true);
+    play(&mut r, 1200, &mut seed, "held after the engage");
+    assert!(r.e.status().hold, "Hold did not engage again");
+    r.check_record("held after the engage");
+}
+
+/// The "copy preset" control's Hold release (CC 45: FUN_080D999A always calls
+/// FUN_080D7BE0(app, 0)) against `Actions::HOLD_RELEASE`, on MOSAIC A (a factory preset: the
+/// copy changes no gain). The copy also enters the save state (app+0x4708) and its UI
+/// (FUN_080C73C2); this run shows whether that state reaches the sound or the random
+/// generator (survey §8.3).
+#[test]
+fn copy_while_held_matches_firmware() {
+    let mut r = mosaic_8x_full();
+    let mut seed = 0x401D_C0B1;
+    play(&mut r, 600, &mut seed, "before Hold");
+    r.set_hold(true);
+    play(&mut r, 600, &mut seed, "held");
+    assert!(r.e.status().hold, "Hold not engaged");
+    midi::cc(&mut r.m, 45, 127).unwrap();
+    r.actions = Actions::HOLD_RELEASE;
+    play(&mut r, 3000, &mut seed, "copied");
+    assert!(!r.e.status().hold, "the copy did not release Hold");
+    r.check_record("after the copy");
+    r.set_hold(false);
+    play(&mut r, 100, &mut seed, "Hold param off");
+    r.set_hold(true);
+    play(&mut r, 1200, &mut seed, "held after the copy");
+    assert!(r.e.status().hold, "Hold did not engage again");
+}
+
+/// Carried Task 4 item: Reverse has no engage gate. A cold boot (its pot scan done, not yet
+/// engaged: app+0x66C = 0) takes CC 47 = 127: app+0x47D0 sets at once, before the engage
+/// (CC 102, in the same gap). `MicrocosmEngine::new()` takes `ControlState::reverse` in the
+/// same block as its own boot engage; from then on app+0x47D0, the Reverse LED and every
+/// voice's requested direction (+0x370) agree through the power-up load and 3000 blocks. (The
+/// plugin boots on the default controls, Reverse off: a restored Reverse reaches the booted
+/// engine as an edge on the first host block.)
+#[test]
+fn reverse_before_the_engage_matches_a_cold_boot() {
+    let mut m = bfin_emu::boot::boot(&mc_diff::elf()).unwrap();
+    let boot_blocks = (m.read_u32(CLOCK) as usize) / BLOCK;
+    let mut e = MicrocosmEngine::new();
+    let mut c = ControlState::default();
+    let rust_block = |e: &mut MicrocosmEngine, c: &ControlState| {
+        let mut io = [[0.0; 2]; BLOCK];
+        e.process_block(&mut io, &CTX, c, Actions::empty());
+    };
+    for _ in 0..boot_blocks {
+        rust_block(&mut e, &c);
+    }
+    assert_eq!(m.read_u8(ENGAGED), 0, "the firmware is engaged already");
+    midi::cc(&mut m, CC_REVERSE, 127).unwrap();
+    assert_eq!(m.read_u8(REVERSE_FLAG), 1, "Reverse was gated before the engage");
+    assert_eq!(m.read_u8(ENGAGED), 0);
+    midi::cc(&mut m, 102, 127).unwrap();
+    c.reverse = true;
+    let mut fw = Box::new(GrainEngine::new());
+    let mut b = 0;
+    while b < 3000 || midi::preset_load_pending(&m).unwrap() {
+        audio::process_block(&mut m, &[[0; 2]; FRAMES]).unwrap();
+        rust_block(&mut e, &c);
+        let at = format!("reverse on, block {b}");
+        assert_eq!(
+            e.clock.reverse.led,
+            decode_reverse_led(|a, n| m.read_bytes(a, n)),
+            "{at}: the Reverse LED"
+        );
+        assert_eq!(
+            (m.read_u8(REVERSE_FLAG), m.read_u8(ENGAGED)),
+            (u8::from(e.status().reverse), u8::from(e.layer.control.onsets_enabled)),
+            "{at}: app+0x47D0 and app+0x66C"
+        );
+        read_engine(&m, &mut fw);
+        let dirs = |g: &GrainEngine| g.voices.iter().map(|v| v.dir_req).collect::<Vec<_>>();
+        assert_eq!(dirs(&e.grain), dirs(&fw), "{at}: the voices' requested directions");
+        b += 1;
+        assert!(b < 20_000, "the power-up load did not end");
+    }
+    assert!(e.status().reverse);
     assert_eq!(midi::loaded_preset(&m).unwrap(), 20);
 }
