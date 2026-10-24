@@ -37,7 +37,7 @@ rm -rf ~/Library/Audio/Plug-Ins/VST3/Microcosm.vst3
 - Host tempo drives effect timing (strip shows "(host)" while playing, "(free)" when the transport is stopped).
 - The engine runs at 48 kHz in 16-sample blocks; the host adapter resamples for other rates and handles odd buffer sizes.
 - Reported latency: the adapter's 16-sample block plus the engine's 17-sample input filter, 33 samples at 48 kHz (more at other rates, for the resamplers).
-- On activation the plugin runs the firmware's boot (about 2 s of engine audio, on silence, in a few hundredths of a second) so the first block already plays MOSAIC A. A second engine is booted beside it: a host reset swaps it in without allocating. Later resets, until the next activation, keep the engine's state (tails included).
+- On activation the plugin runs the firmware's boot (about 2 s of engine audio, on silence, in a few hundredths of a second) so the first block already plays MOSAIC A. A second engine is booted beside it: a host reset swaps it in without allocating. Further resets keep the engine's state (tails included) until deactivation, which boots the spare again. A state load while active (preset browsing, undo) keeps the playing engine and boots nothing, unless the sample rate or buffer size changed; the restored preset loads as a normal preset change.
 - Polarity: the firmware's dry path is inverted (`out = −FIR(in)`, `re/findings/audio-io.md`); the plugin multiplies the engine's output by −1, so the dry signal (Mix at 0) is in phase with the DAW's input. The bypass path is not inverted.
 
 ## Sound status
