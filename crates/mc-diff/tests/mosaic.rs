@@ -1070,7 +1070,7 @@ fn mosaic_window_sweep_matches_firmware() {
         );
         let mut mosaic = layer.mosaic_mut().clone();
         mosaic.variant = variant;
-        let mut governor = cc.governor.clone();
+        let mut governor = cc.governor;
         let mut ctx = ProgramCtx {
             engine: &mut engine,
             clock: &cc.clock,
