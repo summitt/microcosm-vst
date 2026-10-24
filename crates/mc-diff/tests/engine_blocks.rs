@@ -421,6 +421,82 @@ fn engine_program_changes_match_firmware() {
     assert!(voiced.iter().all(|&n| n > 300), "{voiced:?}");
 }
 
+/// Blocks each preset is held in [`knobs_and_program_change_in_one_block_match_firmware`].
+const ONE_GAP_HOLD: usize = 1200;
+
+/// The knob CCs 6, 7, 8, 9, 11 and 12 and a Program Change in the same gap between two blocks
+/// (the plugin's USER-preset recall: `apply_controls` runs the knob setters, then the preset
+/// change, in one block), in both MIDI orders on the firmware: knobs then PC, and PC then knobs.
+/// MOSAIC B, C, D and back to A from the `mosaic-a` snapshot. The output words and the random
+/// generator are bit-exact every block, and every module's state at each change and at the end
+/// of each preset.
+#[test]
+fn knobs_and_program_change_in_one_block_match_firmware() {
+    let mut m = mosaic_a();
+    let mut e = decode_engine(|a, n| m.read_bytes(a, n));
+    let mut c = e.controls;
+    let mut g = Lcg(0x0AE6_0DE5);
+    let mut seed = 0x1B10_C0DE;
+    let mut orders = [0usize; 2];
+    for (k, preset) in [21u8, 22, 23, 20].into_iter().enumerate() {
+        let knobs_first = k % 2 == 0;
+        // Fresh values that differ from the current ones, so every CC is sent.
+        let mut send_knobs = |m: &mut Machine, c: &mut ControlState| {
+            for cc in [6, 7, 8, 9, 11, 12] {
+                let v = loop {
+                    let v = g.below(128) as u8;
+                    let cur = match cc {
+                        6 => c.activity,
+                        7 => c.shape,
+                        8 => c.filter,
+                        9 => c.mix,
+                        11 => c.repeats,
+                        _ => c.space,
+                    };
+                    if f32::from(v) / 127.0 != cur {
+                        break v;
+                    }
+                };
+                set_knob(m, c, cc, v);
+            }
+        };
+        if knobs_first {
+            send_knobs(&mut m, &mut c);
+            midi::pc(&mut m, preset).unwrap();
+        } else {
+            midi::pc(&mut m, preset).unwrap();
+            send_knobs(&mut m, &mut c);
+        }
+        c.preset = mc_dsp::PresetId(preset);
+        orders[usize::from(!knobs_first)] += 1;
+        let order = if knobs_first {
+            "knobs, PC"
+        } else {
+            "PC, knobs"
+        };
+        for b in 0..ONE_GAP_HOLD {
+            let input = if b % 200 < 100 {
+                noise_block(&mut seed)
+            } else {
+                [[0; 2]; FRAMES]
+            };
+            let at = format!("preset {preset} ({order}), block {b}");
+            run_block(&mut m, &mut e, &c, &input, &at);
+            let rng = mc_diff::decode::decode_rng(&m.read_bytes(RNG_STATE, RNG_STATE_LEN));
+            assert!(e.grain.rng == rng, "{at}: the random generator differs");
+            if b == 0 || b == ONE_GAP_HOLD - 1 {
+                check_modules(&m, &mut e, &at);
+            }
+        }
+        assert_eq!(
+            e.layer.callback,
+            Some(mc_dsp::PresetId(preset)),
+            "preset {preset} ({order}): its program is not running"
+        );
+    }
+    assert_eq!(orders, [2, 2], "both MIDI orders");
+}
+
 /// Seconds of test signal after the pre-roll.
 const SIGNAL_SECS: usize = 10;
 
