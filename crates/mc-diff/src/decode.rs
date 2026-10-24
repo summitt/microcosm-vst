@@ -1121,6 +1121,7 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
         divider: word(&app, 0x30C),
         steps,
         step: word(&app, 0x314),
+        host_driven: false,
     };
     let looper = read(LOOPER, 0x330);
     let speed40 = (i64::from(looper[0x218] as i8) << 32) | i64::from(word(&looper, 0x214) as u32);

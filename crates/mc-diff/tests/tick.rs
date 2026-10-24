@@ -806,3 +806,101 @@ fn beat_alignment_puts_steps_on_grid() {
         assert_eq!(divider(2) * 16, PHASE_CYCLE);
     }
 }
+
+/// Runs `beats` host beats at `bpm` from host beat `beat0`, calling `follow_host` every block
+/// as the engine does (playing), with the sample clock starting at `start_clock`. Every step
+/// change must come at the first 1 ms tick at or after its host step boundary, within the
+/// rounding of the anchor to whole samples: less than one sample early, less than one tick
+/// (48 samples) plus one sample late. The step must be the one the host position gives, and no
+/// boundary may be missed.
+fn host_lock_run(bpm: f64, sub: Subdivision, beats: f64, beat0: f64, start_clock: u32) -> usize {
+    const STEPS: u32 = 8;
+    let samples_per_beat = 2_880_000.0 / bpm;
+    let s_idx = SUBDIVISIONS.iter().position(|&x| x == sub).unwrap() as u8;
+    let mult = f64::from(multiplier(s_idx));
+    let div = divider(s_idx);
+    let mut engine = GrainEngine::new();
+    let mut gains = Gains::new();
+    let mut reverb = Reverb::new();
+    let mut pitch_mod = PitchMod::new();
+    let mut filter = ResonantFilter::default();
+    let mut knobs = KnobTargets {
+        looper_speed: 1.0,
+        ..KnobTargets::default()
+    };
+    let mut c = ControlClock::new();
+    c.set_steps(STEPS);
+    c.clock.sample_clock = start_clock;
+    c.clock.clock_at_tick = start_clock;
+    let beat_at = |t: f64| beat0 + t / samples_per_beat;
+    let blocks = (beats * samples_per_beat / BLOCK as f64) as usize;
+    let mut changes: usize = 0;
+    let mut wrapped = false;
+    for n in 0..blocks {
+        let start = (n * BLOCK) as f64;
+        c.follow_host(bpm, beat_at(start), true);
+        let mut t = TickModules {
+            engine: &mut engine,
+            gains: &mut gains,
+            reverb: &mut reverb,
+            pitch_mod: &mut pitch_mod,
+            filter: &mut filter,
+            knobs: &mut knobs,
+        };
+        let before = c.clock.sample_clock;
+        c.begin_block(sub, &mut t, &mut ());
+        wrapped |= c.clock.sample_clock < before;
+        let ev = c.block(&mut t, &mut ());
+        // The block's end, where its tick ran.
+        let end = start + BLOCK as f64;
+        if let Some(step) = ev.step {
+            if n < 4 {
+                continue; // the first alignment may report the current step
+            }
+            changes += 1;
+            let boundary = ((beat_at(end + 1.0)) / mult).floor() * mult;
+            let late = end - (boundary - beat0) * samples_per_beat;
+            assert!(
+                (-1.0..49.0).contains(&late),
+                "{bpm} BPM {sub:?}: step {step} at block {n}, {late:.2} samples after the boundary at beat {boundary}"
+            );
+            let pulses = ((boundary * 24.0).round() as i64).rem_euclid(i64::from(PHASE_CYCLE));
+            let want = (pulses / i64::from(div)) as u32 % STEPS;
+            assert_eq!(step, want, "{bpm} BPM {sub:?}: step at beat {boundary}");
+        }
+    }
+    let expected = ((beat_at(blocks as f64 * BLOCK as f64) / mult).floor()
+        - (beat_at(4.0 * BLOCK as f64) / mult).floor()) as usize;
+    assert!(
+        changes.abs_diff(expected) <= 1,
+        "{bpm} BPM {sub:?}: {changes} step changes for {expected} boundaries"
+    );
+    assert_eq!(wrapped, start_clock > CLOCK_WRAP / 2, "wrap");
+    changes
+}
+
+/// The host lock holds over 500+ beats at tempos whose beat period is not a whole number of
+/// samples (140 BPM: 20571.43; 97.3; 173), at TAP and 8X, from a fractional start beat.
+#[test]
+fn host_lock_holds_at_non_integer_tempos() {
+    for bpm in [140.0, 97.3, 173.0] {
+        for sub in [Subdivision::Tap, Subdivision::Octuple] {
+            let n = host_lock_run(bpm, sub, 520.0, 0.37, 0);
+            assert!(n >= 500, "{bpm} {sub:?}: {n}");
+        }
+    }
+}
+
+/// The host lock holds across the 30-minute sample-clock wrap.
+#[test]
+fn host_lock_holds_across_the_clock_wrap() {
+    // The tick at the wrap sees a jumped phase unless the wrap keeps it; the start beats vary
+    // where that jump lands, so some land on a step boundary.
+    let start = CLOCK_WRAP - 48 * 2_000;
+    for k in 0..24 {
+        let beat0 = 3.5 + f64::from(k) * 0.173;
+        for sub in [Subdivision::Tap, Subdivision::Octuple] {
+            host_lock_run(140.0, sub, 60.0, beat0, start);
+        }
+    }
+}

@@ -345,13 +345,28 @@ firmware's tempo representation (`period`, `pulse_samples`, `pulse`, `origin`) :
 - **`align_to_beat(beat)`** (`beat` = host quarter-note position of the next block's first
   sample): `p = (24 · beat) mod 384` pulses (16 beats; beat 0 → pulse 0, step 0) and `origin =
   sample_clock - round(p · pulse)`. Nothing else changes: the 1 ms grid keeps the emulator's
-  phase and the step index is not rewritten (it follows at the next step boundary, as on the
-  pedal after a tap). A step boundary is seen at the first tick at or after it, ≤ 47 samples
-  later; when the boundaries fall on block starts (a block-aligned `align_to_beat(0)` and a
-  period that is a multiple of 16 samples, e.g. 120 BPM), the step changes at the end of the
-  block before, of, or after the boundary's block. Task 15 calls it when `BlockContext.jumped`
-  is set or playback starts; the plugin's transport clock also sets `jumped` when the host
-  position drifts by more than 0.01 beat.
+  phase and the step index is not rewritten (it follows at the next step boundary).
+- **`follow_host(tempo_bpm, beat, playing)`: what the engine calls, every block, before
+  `begin_block`, with `BlockContext.tempo_bpm / beat / playing`.** It sets the tempo and, while
+  playing, re-anchors with `align_to_beat(beat)` **every block**. This is needed because the
+  period is a whole number of samples. At 140 BPM, for example, the period is 20 571 against the
+  host's 20 571.43, so a free-running phase gains up to 0.5 sample per beat: 16 samples after
+  about 37 beats and some 300 samples after 5 minutes. Nothing in the plugin would notice: the
+  transport clock's `jumped` compares the host with its own f64 prediction, not with this phase.
+  Re-anchored every block, the phase error stays below one sample (the anchor's rounding plus
+  16 samples of the period's relative error). Stopped (`playing` false), the clock runs on
+  freely at the last tempo (spec). `BlockContext.jumped` needs no separate handling.
+- **The lock's bound.** A step change happens at the first 1 ms tick at or after the host step
+  boundary, within the anchor's rounding: from less than 1 sample early to less than 48 + 1
+  samples late. Ticks come every 48 samples, so a step can land up to 2 blocks after the block
+  holding its boundary. That granularity is the firmware's control rate. Re-phasing the tick
+  grid would change the timing of everything the tick drives, which is not tempo
+  representation, so it is not done. When the boundaries fall on block starts on the default
+  grid (120 BPM aligned at a block start), the change lands within one block.
+- **The sample-clock wrap.** Once `follow_host` has run (`Clock::host_driven`), the 30-minute
+  wrap shifts `origin` and `clock_at_tick` with the clock, so `clock - origin` is unchanged and
+  the firmware's phase glitch (§2.2) does not happen. Without the host, as in the parity tests,
+  the firmware's behaviour is kept.
 - Firmware parity holds while the tempo is the default (120 BPM) and `align_to_beat` has not been
   called (the firmware's own origin).
 
@@ -373,15 +388,13 @@ firmware's tempo representation (`period`, `pulse_samples`, `pulse`, `origin`) :
 
 ## 7. Risks
 
-- **Sample-clock wrap** (30 min): the firmware's phase glitch (§2.2) is reproduced. A free-running
-  plugin session longer than 30 minutes without a transport jump gets it too (a phase jump, then
-  the step timing quantised to 512 samples, which at 300 BPM / 8X (400-sample pulses) can skip
-  steps). Task 15 can avoid it by re-aligning after the wrap; not done here (parity).
+- **Sample-clock wrap** (30 min): reproduced only while the clock is not host-driven (parity);
+  with `follow_host` the wrap keeps the phase (§5).
 - The timer's phase against the audio is the emulator's choice (`midi-input.md` §3).
 
 ## 8. Proof
 
-`cargo test -p mc-diff --release --test tick` (fixture `mosaic-a`), 8 tests. The sequence tests
+`cargo test -p mc-diff --release --test tick` (fixture `mosaic-a`), 10 tests. The sequence tests
 run the firmware block by block and stop each block at the audio callback's return (before the
 timer tick). The modules the tick touches (engine, gains, reverb, the global pitch modulation
 and filter, the knob targets) are decoded from that state, the Rust tick runs on them, and the
@@ -419,6 +432,13 @@ compared again at the audio callback's entry. Input: noise, 200 blocks on / 200 
 - `tempo_extremes_stay_in_firmware_ranges` (Rust only): 20 BPM, 300 BPM and 60 → 240 BPM at every
   subdivision, about 180 000 blocks: the tempo sync's length, `random_len_max`, the interval and the
   step period within [1200, 0x180000], `4x` within 0x180000, the step below the step count.
+- `host_lock_holds_at_non_integer_tempos` (Rust only): `follow_host` every block at 140, 97.3
+  and 173 BPM, TAP and 8X, 520 beats from beat 0.37. Every step change comes at the first tick
+  at or after its host boundary (−1..49 samples), carries the host's step, and no boundary is
+  missed. Aligning only once instead fails at 140 BPM within 16 beats.
+- `host_lock_holds_across_the_clock_wrap` (Rust only): the same check at 140 BPM across the wrap,
+  for 24 start beats × TAP and 8X. Without the wrap shift it fails: the jumped phase lands on a
+  step boundary.
 - `beat_alignment_puts_steps_on_grid` (Rust only): 120 BPM, TAP, `align_to_beat(0)` at blocks 0,
   1, 2 and 1001: 20 step changes in 20 beats, each within one block of its beat, counting 1, 2, ...
   modulo 8.
@@ -434,8 +454,8 @@ phase did not change.
 
 ## 9. Notes for Tasks 14 and 15
 
-- Call `begin_block(sub, …)` before the block's audio and use the clock it returns; call
-  `block(…)` after it. `TickModules` lends the modules; `PresetLayer` is the preset program's
+- Per block: `follow_host(ctx.tempo_bpm, ctx.beat, ctx.playing)`, then `begin_block(sub, …)`
+  before the audio (use the clock it returns), then `block(…)` after it. `TickModules` lends the modules; `PresetLayer` is the preset program's
   hook (both methods default to nothing).
 - `KnobTargets::looper_speed` must hold the firmware's app+0x4798 (power-on 1.0): a 0.0 (the
   struct's `Default`) makes the governor glide the looper speed to 0, costing 4 voices meanwhile.

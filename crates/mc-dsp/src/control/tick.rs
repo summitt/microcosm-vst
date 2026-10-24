@@ -125,6 +125,9 @@ pub struct Clock {
     /// The preset's step count (its descriptor's +0xC) and the step index [app+0x314].
     pub steps: i32,
     pub step: i32,
+    /// The host drives the clock ([`ControlClock::follow_host`]); not a firmware field. The
+    /// sample-clock wrap then keeps `clock − origin` (the firmware does not: §2.2 of the note).
+    pub host_driven: bool,
 }
 
 impl Default for Clock {
@@ -157,6 +160,7 @@ impl Clock {
             divider: PULSES_PER_BEAT,
             steps: 1,
             step: 0,
+            host_driven: false,
         }
     }
 
@@ -164,6 +168,10 @@ impl Clock {
     pub fn advance(&mut self) {
         self.sample_clock += BLOCK as u32;
         if self.sample_clock > CLOCK_WRAP {
+            if self.host_driven {
+                self.origin = self.origin.wrapping_sub(self.sample_clock);
+                self.clock_at_tick = self.clock_at_tick.wrapping_sub(self.sample_clock);
+            }
             self.wrapped = true;
             self.sample_clock = 0;
         }
@@ -564,6 +572,20 @@ impl ControlClock {
         c.origin = c
             .sample_clock
             .wrapping_sub((p * f64::from(c.pulse)).round() as u32);
+    }
+
+    /// The host transport, once per block before [`Self::begin_block`] (`BlockContext`: the
+    /// tempo, the beat at the block's first sample, playing). The tempo always follows the host
+    /// ([`Self::set_tempo_bpm`]); while playing the phase is re-anchored to the host beat every
+    /// block ([`Self::align_to_beat`]), so the integer beat period's rounding (up to 0.5 sample
+    /// per beat) never accumulates; stopped, the clock runs on freely at the last tempo. From
+    /// the first call on, the 30-minute sample-clock wrap keeps the phase.
+    pub fn follow_host(&mut self, tempo_bpm: f64, beat: f64, playing: bool) {
+        self.clock.host_driven = true;
+        self.set_tempo_bpm(tempo_bpm);
+        if playing {
+            self.align_to_beat(beat);
+        }
     }
 
     /// FUN_080DC3B2: the reverb mode the knobs ask for (`KnobTargets::reverb_mode`).
