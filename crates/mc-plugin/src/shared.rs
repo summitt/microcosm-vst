@@ -49,15 +49,9 @@ pub struct StatusAtomics {
     pub latency: AtomicU32,
     /// `ControlResolver::overridden_mask()`.
     pub overridden: AtomicU32,
-    /// The engine's Hold sampler is engaged (`EngineStatus::hold`).
-    pub hold: AtomicBool,
-    /// The engine's Reverse (`EngineStatus::reverse`).
-    pub reverse: AtomicBool,
-    /// The `ControlState::hold` the engine was last given: the status above already reflects
-    /// a `hold` param equal to it (the editor syncs the param only then).
-    pub hold_sent: AtomicBool,
-    /// Buffers processed (wrapping): tells the editor a new status arrived.
-    pub buffers: AtomicU32,
+    /// The Hold and Reverse status in one word, stored and loaded at once so the editor never
+    /// sees one buffer's Hold with another's `hold_sent` ([`HoldWord`]).
+    pub hold_word: AtomicU32,
 }
 
 /// One consistent-enough read of [`StatusAtomics`] (fields are read individually).
@@ -86,6 +80,41 @@ impl StatusSnapshot {
             loop_len_s: self.loop_len_s,
             hold: self.hold,
             reverse: self.reverse,
+        }
+    }
+}
+
+/// [`StatusAtomics::hold_word`]: bit 0 Hold, bit 1 Reverse, bit 2 `hold_sent`, bits 3–31 the
+/// buffer count (wrapping at 2^29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldWord {
+    /// The engine's Hold sampler is engaged (`EngineStatus::hold`).
+    pub hold: bool,
+    /// The engine's Reverse (`EngineStatus::reverse`).
+    pub reverse: bool,
+    /// The `ControlState::hold` the engine last applied: the status reflects a `hold` param
+    /// equal to it (the editor syncs the param only then).
+    pub hold_sent: bool,
+    /// Buffers processed: tells the editor a new status arrived.
+    pub buffers: u32,
+}
+
+impl HoldWord {
+    const COUNT_SHIFT: u32 = 3;
+
+    pub fn pack(self) -> u32 {
+        u32::from(self.hold)
+            | u32::from(self.reverse) << 1
+            | u32::from(self.hold_sent) << 2
+            | self.buffers << Self::COUNT_SHIFT
+    }
+
+    pub fn unpack(w: u32) -> Self {
+        Self {
+            hold: w & 1 != 0,
+            reverse: w & 2 != 0,
+            hold_sent: w & 4 != 0,
+            buffers: w >> Self::COUNT_SHIFT,
         }
     }
 }
@@ -126,13 +155,26 @@ impl StatusAtomics {
         store_f32(&self.loop_len_s, status.loop_len_s);
         self.latency.store(latency, Ordering::Relaxed);
         self.overridden.store(overridden, Ordering::Relaxed);
-        self.hold.store(status.hold, Ordering::Relaxed);
-        self.reverse.store(status.reverse, Ordering::Relaxed);
-        self.hold_sent.store(hold_sent, Ordering::Relaxed);
-        self.buffers.fetch_add(1, Ordering::Relaxed);
+        // Only the audio thread stores: the load-then-store keeps the count without a RMW.
+        let buffers = HoldWord::unpack(self.hold_word.load(Ordering::Relaxed))
+            .buffers
+            .wrapping_add(1);
+        let word = HoldWord {
+            hold: status.hold,
+            reverse: status.reverse,
+            hold_sent,
+            buffers,
+        };
+        self.hold_word.store(word.pack(), Ordering::Release);
     }
 
     pub fn load(&self) -> StatusSnapshot {
+        let HoldWord {
+            hold,
+            reverse,
+            hold_sent,
+            buffers,
+        } = HoldWord::unpack(self.hold_word.load(Ordering::Acquire));
         StatusSnapshot {
             tempo_bpm: load_f32(&self.tempo_bpm),
             beat: load_f32(&self.beat),
@@ -142,10 +184,10 @@ impl StatusAtomics {
             loop_len_s: load_f32(&self.loop_len_s),
             latency: self.latency.load(Ordering::Relaxed),
             overridden: self.overridden.load(Ordering::Relaxed),
-            hold: self.hold.load(Ordering::Relaxed),
-            reverse: self.reverse.load(Ordering::Relaxed),
-            hold_sent: self.hold_sent.load(Ordering::Relaxed),
-            buffers: self.buffers.load(Ordering::Relaxed),
+            hold,
+            reverse,
+            hold_sent,
+            buffers,
         }
     }
 }

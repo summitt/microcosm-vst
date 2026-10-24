@@ -45,3 +45,24 @@ fn status_atomics_round_trip() {
     assert_eq!((s.hold, s.reverse, s.hold_sent), (false, false, false));
     assert_eq!(s.buffers, 2, "one per store");
 }
+
+/// The Hold status the editor syncs from is one word: one store, one load (no torn read of
+/// Hold against `hold_sent` and the buffer count).
+#[test]
+fn hold_word_packs_one_consistent_status() {
+    use mc_plugin::shared::HoldWord;
+    for bits in 0..8u32 {
+        for buffers in [0, 1, 5, (1 << 29) - 1] {
+            let w = HoldWord {
+                hold: bits & 1 != 0,
+                reverse: bits & 2 != 0,
+                hold_sent: bits & 4 != 0,
+                buffers,
+            };
+            assert_eq!(HoldWord::unpack(w.pack()), w);
+        }
+    }
+    // The count wraps at 2^29 without touching the flags.
+    let w = HoldWord { hold: true, reverse: false, hold_sent: true, buffers: 1 << 29 };
+    assert_eq!(HoldWord::unpack(w.pack()), HoldWord { buffers: 0, ..w });
+}

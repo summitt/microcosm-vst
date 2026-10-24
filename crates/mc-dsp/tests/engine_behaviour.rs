@@ -538,6 +538,7 @@ fn hold_toggle_storm_stays_bounded() {
     let mut c = c;
     let per_toggle = RATE / 100 / BLOCK;
     let mut peak = 0.0f32;
+    let mut clamped = 0usize;
     for b in 0..10 * RATE / BLOCK {
         if b % per_toggle == 0 {
             c.hold = !c.hold;
@@ -553,11 +554,15 @@ fn hold_toggle_storm_stays_bounded() {
                 "block {b}: non-finite output"
             );
             peak = peak.max(f[0].abs()).max(f[1].abs());
+            clamped += usize::from(f[0].abs() >= CLAMP) + usize::from(f[1].abs() >= CLAMP);
         }
         assert_eq!(e.status().hold, c.hold, "block {b}: status().hold");
     }
-    eprintln!("toggle storm peak {peak}");
-    assert!(peak <= CLAMP, "peak {peak} past the output clamp");
+    eprintln!("toggle storm peak {peak}, {clamped} samples at the clamp");
+    // The output clamp bounds every sample, so `peak <= CLAMP` cannot fail: the storm must stay
+    // clear of it (measured peak 0.77), with no sample at the clamp.
+    assert!(peak < 0.9, "peak {peak} (the clamp is {CLAMP})");
+    assert_eq!(clamped, 0, "the storm ran into the output clamp");
 }
 
 /// `Actions::HOLD_RELEASE` (the bypass's and the copy's release, Ruling P2) drops Hold after
