@@ -225,7 +225,7 @@ by the per-step callbacks 0x8C048D82, 0x8C048F2E, 0x8C048FD2, 0x8C049076; its he
 | FUN_080B79D2 | `set_onset_window(x, clock)` | step |
 | FUN_080BA4A8 | `record_onset(clock)` | step via FUN_080D6308 |
 
-Also ported, for the preset change and the constructor: FUN_080B79B0 `set_fade`, FUN_080BA582
+Task 13 added FUN_080BF0A8 `set_tempo_length(x)` (the tempo sync FUN_080E087C, which every apply calls; re/findings/control-tick.md §2.9). Also ported, for the preset change and the constructor: FUN_080B79B0 `set_fade`, FUN_080BA582
 `release_voice`, FUN_080BA5FC `release_all`, FUN_080BA556 `release_voice_now`, FUN_080BF892
 `set_feedback`, FUN_080BC9FC `set_voice_spread`, FUN_080BB6BA `set_onset_lag`, FUN_080B7B66 /
 FUN_080B7B54 `request_clear_onsets` / `request_clear_trigger_times`. Not ported (no MOSAIC

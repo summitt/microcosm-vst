@@ -27,6 +27,9 @@ const FEEDBACK_MAX: f32 = 0.85;
 const RELEASE_PER_MS: f32 = 1.0 / 48.0;
 /// The reset's release step (0.0025: 400 samples).
 const RESET_RELEASE_STEP: i32 = 0x51_EB85;
+/// The tempo-length setter halves its argument while it is at least this (8.192 s;
+/// FUN_080BF0A8).
+const TEMPO_LENGTH_LIMIT: f32 = 393_216.0;
 /// The launcher's voice cap: no launch while 9 or more voices play (FUN_080BE45E).
 const LAUNCH_VOICE_CAP: i32 = 9;
 
@@ -168,6 +171,26 @@ impl GrainEngine {
             .ok()
             .and_then(|i| self.tempo_table().get(i).copied())
             .unwrap_or(0.0)
+    }
+
+    /// FUN_080BF0A8: the tempo lengths from one step period `x` (samples; the control clock's
+    /// tempo sync FUN_080E087C passes `pulse × 24 × multiplier`). `x` at or above 393216 is
+    /// halved until below; then the eight tempo lengths are `x/32 ... x/2, x, 2x, 4x`, the
+    /// longest random length is `x`, and the tempo resync [`Self::resync_lengths`] runs.
+    pub fn set_tempo_length(&mut self, x: f32) {
+        let x = halve_tempo_length(x);
+        self.tempo_lengths = [
+            x / 32.0,
+            x / 16.0,
+            x / 8.0,
+            x / 4.0,
+            x / 2.0,
+            x,
+            x * 2.0,
+            x * 4.0,
+        ];
+        self.random_len_max = x;
+        self.resync_lengths();
     }
 
     /// FUN_080BF916: the engine reset every preset apply starts with. `clock` is the sample
@@ -712,9 +735,35 @@ impl Launcher {
     }
 }
 
+/// The halving of FUN_080BF0A8: if `x >= 393216`, `x / 2` until the magnitude is below it (a
+/// NaN stops; +inf, on which the firmware would never return, stops at once).
+fn halve_tempo_length(x: f32) -> f32 {
+    let mut x = x;
+    if x >= TEMPO_LENGTH_LIMIT {
+        loop {
+            x /= 2.0;
+            let mag = x.to_bits() & 0x7FFF_FFFF;
+            if !(TEMPO_LENGTH_LIMIT.to_bits()..0x7F80_0000).contains(&mag) {
+                break;
+            }
+        }
+    }
+    x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempo_length_halving() {
+        assert_eq!(halve_tempo_length(393_215.0), 393_215.0);
+        assert_eq!(halve_tempo_length(393_216.0), 196_608.0);
+        assert_eq!(halve_tempo_length(576_000.0), 288_000.0);
+        assert_eq!(halve_tempo_length(-1e9), -1e9);
+        assert!(halve_tempo_length(f32::NAN).is_nan());
+        assert_eq!(halve_tempo_length(f32::INFINITY), f32::INFINITY);
+    }
 
     /// The float literals are the firmware's immediates (bit patterns from the instructions).
     #[test]

@@ -6,10 +6,13 @@ use mc_dsp::chain::band_filter::BandFilter;
 use mc_dsp::chain::envelope::{Detector, EnvelopeFollower};
 use mc_dsp::chain::gains::{Gains, Ramp, Smoother, STEP_FAST, STEP_SLOW};
 use mc_dsp::chain::input::{FirState, InputStage, FIR_LEN};
-use mc_dsp::chain::lowpass::ResonantFilter;
-use mc_dsp::chain::pitch_mod::{PitchMod, DELAY_LEN};
+use mc_dsp::chain::lowpass::{CutoffGlide, ResonantFilter};
+use mc_dsp::chain::pitch_mod::{DepthControl, PitchMod, DELAY_LEN};
 use mc_dsp::chain::reverb::{
     Allpass, Diffuser, Fades, Reverb, ALLPASS_LEN, DIFFUSER_DELAYS, DIFFUSER_LEN,
+};
+use mc_dsp::control::tick::{
+    Clock, ControlClock, Governor, LooperFlags, LooperSpeedGlide, ReverbSequence,
 };
 use mc_dsp::voice::delay::LINE_LEN;
 use mc_dsp::voice::engine::{LAUNCHERS, SCRATCH_LEN, TEMPO_DIVISIONS, VOICES};
@@ -1056,4 +1059,107 @@ pub fn grain_engine_field_bits(e: &GrainEngine) -> Vec<(String, u64)> {
     out.push(("delay.fb_l".into(), e.delay.fb_l as u32 as u64));
     out.push(("delay.fb_r".into(), e.delay.fb_r as u32 as u64));
     out
+}
+
+/// The application object (the control layer's state).
+pub const APP: u32 = 0x0800_CDBC;
+/// Bytes of the application object [`decode_control_clock`] reads.
+pub const APP_LEN: usize = 0x4B40;
+/// The control tick's globals outside the application object (re/findings/control-tick.md §3).
+pub const CLOCK_WRAPPED: u32 = 0x1190_2FF8;
+pub const GOVERNOR_LOAD: u32 = 0x0800_D44C;
+pub const GOVERNOR_MAX_INDEX: u32 = 0x0800_D450;
+pub const LOOPER_GLIDE: u32 = 0x0800_D58C;
+pub const LOOPER_GLIDE_TICKS: u32 = 0x1180_2DA8;
+pub const DEPTH_TICKS: u32 = 0x1180_2DB0;
+pub const CUTOFF_GLIDE_TICKS: u32 = 0x0801_20A8;
+/// The looper object; its speed is a 40-bit value at +0x214 (low word) / +0x218 (top byte), its
+/// state flags the bytes +0x32D..+0x32F.
+pub const LOOPER: u32 = 0x0800_C480;
+/// The preset descriptor table (one pointer per preset) and the user preset's descriptor.
+pub const DESCRIPTORS: u32 = 0x1190_173C;
+pub const USER_DESCRIPTOR: u32 = 0x1190_17EC;
+
+/// The control clock and tick state ([`ControlClock`]) from a machine-independent byte source
+/// `read(addr, len)`: the application object, the sample clock and the globals above, and the
+/// loaded preset's step count from its descriptor. The step last reported is the current step.
+/// Panics if the flags are not 0/1 or the subdivision is above 5.
+pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlClock {
+    let app = read(APP, APP_LEN);
+    let w = |addr: u32| word(&read(addr, 4), 0);
+    let flag = |b: u8| match b {
+        0 => false,
+        1 => true,
+        x => panic!("flag byte {x}"),
+    };
+    let desc = app[0x310];
+    let table = if desc == 0xFD {
+        USER_DESCRIPTOR
+    } else {
+        DESCRIPTORS + 4 * u32::from(desc)
+    };
+    let steps = w(w(table) as u32 + 0xC);
+    let sub = app[0x301];
+    assert!(sub < 6, "subdivision {sub}");
+    let clock = Clock {
+        sample_clock: w(CLOCK) as u32,
+        wrapped: w(CLOCK_WRAPPED) != 0,
+        clock_at_tick: word(&app, 0x1C) as u32,
+        origin: word(&app, 0x28) as u32,
+        period: word(&app, 0x2F0) as u32,
+        pulse_samples: word(&app, 0x44) as u32,
+        pulse: float(&app, 0x48),
+        phase: word(&app, 0x38),
+        last_phase: word(&app, 0x3C),
+        beat: app[0x40],
+        last_beat: app[0x41],
+        ticks: word(&app, 0x2EC) as u32,
+        scaled_period: float(&app, 0x2F8),
+        scaled_period_ms: float(&app, 0x2FC),
+        subdivision: Some(sub),
+        multiplier: float(&app, 0x304),
+        divider: word(&app, 0x30C),
+        steps,
+        step: word(&app, 0x314),
+    };
+    let looper = read(LOOPER, 0x330);
+    let speed40 = (i64::from(looper[0x218] as i8) << 32) | i64::from(word(&looper, 0x214) as u32);
+    let mut c = ControlClock::new();
+    c.clock = clock;
+    c.governor = Governor {
+        load: w(GOVERNOR_LOAD),
+        max_index: w(GOVERNOR_MAX_INDEX),
+    };
+    c.looper_glide = LooperSpeedGlide {
+        value: f32::from_bits(w(LOOPER_GLIDE) as u32),
+        ticks: w(LOOPER_GLIDE_TICKS),
+        speed: speed40 as f32 / 2_147_483_648.0,
+    };
+    c.looper = LooperFlags {
+        flags: [
+            flag(looper[0x32D]),
+            flag(looper[0x32E]),
+            flag(looper[0x32F]),
+        ],
+        mode: word(&app, 0x67C),
+    };
+    c.depth = DepthControl {
+        applied: float(&app, 0x4B24),
+        ticks: w(DEPTH_TICKS),
+    };
+    c.cutoff = CutoffGlide {
+        value: float(&app, 0x475C),
+        ticks: w(CUTOFF_GLIDE_TICKS) as u32,
+    };
+    c.reverb = ReverbSequence {
+        state: word(&app, 0x33C),
+        prev: word(&app, 0x340),
+        phase: word(&app, 0x24C),
+        since: word(&app, 0x250) as u32,
+        requested: float(&app, 0x4B1C) as u8,
+        trails_step: float(&app, 0x670),
+    };
+    c.hold = flag(app[0x58]);
+    c.set_reported_step(c.clock.step);
+    c
 }
