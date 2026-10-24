@@ -73,19 +73,26 @@ impl Lcg {
     }
 }
 
-/// Sets knob CC `cc` to `v` on the firmware (MIDI) and in `c` (`v / 127`).
+/// Sets knob CC `cc` to `v` on the firmware (MIDI) and in `c` (`v / 127`). A value equal to
+/// the knob's current one is not sent: the firmware's CC handler re-runs the knob's setter even
+/// then (the Mix and Space laws restart their glides), while for `ControlState` (and a pot) an
+/// unchanged value is no change.
 fn set_knob(m: &mut Machine, c: &mut ControlState, cc: u8, v: u8) {
-    midi::cc(m, cc, v).unwrap();
     let x = f32::from(v) / 127.0;
-    match cc {
-        6 => c.activity = x,
-        7 => c.shape = x,
-        8 => c.filter = x,
-        9 => c.mix = x,
-        11 => c.repeats = x,
-        12 => c.space = x,
+    let knob = match cc {
+        6 => &mut c.activity,
+        7 => &mut c.shape,
+        8 => &mut c.filter,
+        9 => &mut c.mix,
+        11 => &mut c.repeats,
+        12 => &mut c.space,
         _ => panic!("CC {cc} not mirrored"),
+    };
+    if *knob == x {
+        return;
     }
+    *knob = x;
+    midi::cc(m, cc, v).unwrap();
 }
 
 /// Runs one block on both sides and asserts that the outputs are bit-exact. `input` is the
@@ -352,6 +359,65 @@ fn engine_blocks_match_firmware_from_snapshot() {
         wet_blocks > 1000 && voiced_blocks > 1000 && grains >= 5,
         "{wet_blocks} / {voiced_blocks} / {grains}"
     );
+}
+
+/// Blocks each preset is held in [`engine_program_changes_match_firmware`].
+const HOLD: usize = 1600;
+
+/// MOSAIC B, C, D and back to A by Program Change from the `mosaic-a` snapshot (Time at 8X):
+/// MIDI PC on the firmware, `ControlState::preset` in Rust (the plugin's path: `apply_controls` →
+/// `select_preset` → the change, the load with its chain-filter step, the apply), with knob
+/// changes and noise bursts. The output words are bit-exact every block, and so is the grain
+/// engine's random generator (which every draw of the programs advances).
+#[test]
+fn engine_program_changes_match_firmware() {
+    let mut m = mosaic_a();
+    let mut e = decode_engine(|a, n| m.read_bytes(a, n));
+    let mut c = e.controls;
+    let mut g = Lcg(0x9C0D_E5ED);
+    let mut seed = 0x0B0B_1E5E;
+    let mut voiced = [0usize; 4];
+    // Time to 8X (CC 10 = 126, zone 5), so the programs step every 62.5 ms.
+    // Its own block: within one block the engine applies a preset change before the
+    // subdivision (as a PC followed by a CC; re/findings/engine.md §1).
+    midi::cc(&mut m, 10, 126).unwrap();
+    c.subdivision = mc_dsp::Subdivision::Octuple;
+    run_block(&mut m, &mut e, &c, &[[0; 2]; FRAMES], "Time to 8X");
+    for (k, preset) in [21u8, 22, 23, 20].into_iter().enumerate() {
+        midi::pc(&mut m, preset).unwrap();
+        c.preset = mc_dsp::PresetId(preset);
+        for b in 0..HOLD {
+            if b % 250 == 100 {
+                for cc in [6, 7, 8, 9, 11, 12] {
+                    set_knob(&mut m, &mut c, cc, g.below(128) as u8);
+                }
+            }
+            let input = if b % 200 < 100 {
+                noise_block(&mut seed)
+            } else {
+                [[0; 2]; FRAMES]
+            };
+            let at = format!("preset {preset}, block {b}");
+            run_block(&mut m, &mut e, &c, &input, &at);
+            let rng = mc_diff::decode::decode_rng(&m.read_bytes(RNG_STATE, RNG_STATE_LEN));
+            assert!(e.grain.rng == rng, "{at}: the random generator differs");
+            if e.layer.callback == Some(mc_dsp::PresetId(preset)) {
+                voiced[k] += usize::from(e.grain.active_voices() > 0);
+            }
+        }
+        assert_eq!(
+            e.layer.loaded,
+            u32::from(preset),
+            "preset {preset} not loaded"
+        );
+        assert_eq!(
+            e.layer.callback,
+            Some(mc_dsp::PresetId(preset)),
+            "preset {preset}'s program not running"
+        );
+    }
+    eprintln!("blocks with voices under B, C, D, A: {voiced:?}");
+    assert!(voiced.iter().all(|&n| n > 300), "{voiced:?}");
 }
 
 /// Seconds of test signal after the pre-roll.

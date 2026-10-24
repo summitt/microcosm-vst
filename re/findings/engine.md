@@ -29,6 +29,9 @@ What `MicrocosmEngine::process_words` does, in the firmware's order (the plugin 
    looper speed, Activity and Repeats are read by the tick and the programs. A new preset →
    `ProgramLayer::request` (a Program Change).
 2. `ControlClock::follow_host`, `ControlClock::begin_block` (subdivision change, clock +16).
+   So within one block a preset change comes before a subdivision change, as a MIDI PC sent
+   before the Time CC (the order matters for the change's request time, `app+0x1C`, which
+   the subdivision change resets to the sample clock).
 3. **Main block process FUN_11A02F48** (below).
 4. The envelope follower's level → `ProgramLayer::onset_level`; `ControlClock::block` (the
    1 ms tick when the clock is a multiple of 48, with the program layer at its places).

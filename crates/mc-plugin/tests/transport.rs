@@ -2,7 +2,11 @@ use mc_dsp::{BLOCK, SAMPLE_RATE};
 use mc_plugin::transport::{HostTransport, TransportClock};
 
 fn host(tempo: f64, beat: f64) -> HostTransport {
-    HostTransport { tempo: Some(tempo), beat: Some(beat), playing: true }
+    HostTransport {
+        tempo: Some(tempo),
+        beat: Some(beat),
+        playing: true,
+    }
 }
 fn step(tempo: f64) -> f64 {
     BLOCK as f64 * tempo / 60.0 / SAMPLE_RATE as f64
@@ -59,7 +63,14 @@ fn stopped_free_runs() {
     let mut c = TransportClock::new();
     c.begin_buffer(&host(90.0, 1.0), 0.0);
     let a = c.next_block();
-    c.begin_buffer(&HostTransport { tempo: None, beat: None, playing: false }, 0.0);
+    c.begin_buffer(
+        &HostTransport {
+            tempo: None,
+            beat: None,
+            playing: false,
+        },
+        0.0,
+    );
     let b = c.next_block();
     let d = c.next_block();
     assert!(!b.playing && !d.playing);
@@ -72,7 +83,14 @@ fn stopped_free_runs() {
 #[test]
 fn no_tempo_defaults_to_120() {
     let mut c = TransportClock::new();
-    c.begin_buffer(&HostTransport { tempo: None, beat: None, playing: true }, 0.0);
+    c.begin_buffer(
+        &HostTransport {
+            tempo: None,
+            beat: None,
+            playing: true,
+        },
+        0.0,
+    );
     assert_eq!(c.next_block().tempo_bpm, 120.0);
 }
 
@@ -86,8 +104,60 @@ fn offset_shifts_beat() {
 #[test]
 fn playing_without_position_reports_not_playing() {
     let mut c = TransportClock::new();
-    c.begin_buffer(&HostTransport { tempo: Some(100.0), beat: None, playing: true }, 0.0);
+    c.begin_buffer(
+        &HostTransport {
+            tempo: Some(100.0),
+            beat: None,
+            playing: true,
+        },
+        0.0,
+    );
     assert!(!c.next_block().playing);
-    c.begin_buffer(&HostTransport { tempo: None, beat: Some(f64::NAN), playing: true }, 0.0);
+    c.begin_buffer(
+        &HostTransport {
+            tempo: None,
+            beat: Some(f64::NAN),
+            playing: true,
+        },
+        0.0,
+    );
     assert!(!c.next_block().playing);
+}
+
+/// Tempo automation: a ramp 60 → 240 BPM over 20 s and back. The host reports the exact beat
+/// at each 512-sample buffer; every engine block's beat stays within one 1 ms control tick (48
+/// samples) of the true position (R20's bound), and no block reports a jump.
+#[test]
+fn tempo_ramp_stays_within_one_tick() {
+    const BUF: usize = 512;
+    let sr = SAMPLE_RATE as f64;
+    let ramp = 20.0 * sr;
+    let tempo_at = |n: f64| {
+        let t = n % (2.0 * ramp);
+        let x = if t < ramp { t / ramp } else { 2.0 - t / ramp };
+        60.0 + 180.0 * x
+    };
+    // The true beat at sample n: the integral of tempo / 60 / sr, sample by sample.
+    let total = (40.0 * sr) as usize;
+    let mut beats = Vec::with_capacity(total + 1);
+    let mut b = 0.0f64;
+    for n in 0..=total {
+        beats.push(b);
+        b += tempo_at(n as f64) / 60.0 / sr;
+    }
+    let mut c = TransportClock::new();
+    let mut worst = 0.0f64;
+    for buf in 0..total / BUF {
+        let n0 = buf * BUF;
+        c.begin_buffer(&host(tempo_at(n0 as f64), beats[n0]), 0.0);
+        for k in 0..BUF / BLOCK {
+            let n = n0 + k * BLOCK;
+            let ctx = c.next_block();
+            let err = (ctx.beat - beats[n]).abs() * 60.0 / tempo_at(n as f64) * sr;
+            worst = worst.max(err);
+            assert!(err <= 48.0, "sample {n}: {err:.1} samples off");
+            assert_eq!(ctx.jumped, n == 0, "sample {n}: jump reported");
+        }
+    }
+    eprintln!("worst error {worst:.2} samples");
 }

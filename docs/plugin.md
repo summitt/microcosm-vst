@@ -46,7 +46,7 @@ Each preset carries a confidence label; the strip's DSP note shows it for the ef
 
 | Presets | Label | What plays |
 |---|---|---|
-| MOSAIC A–D (20–23) | emulator-matched | The whole engine, bit-exact against the firmware in the emulator (`cargo test -p mc-diff --release --test engine_blocks`). |
+| MOSAIC A–D (20–23) | emulator-matched | The whole engine, bit-exact against the firmware in the emulator. `cargo test -p mc-diff --release --test engine_blocks`: MOSAIC A from a firmware snapshot with knob changes and from a cold boot through 10 s of test signal, and the Program Changes A → B → C → D → A through the plugin's preset path (each preset held for 1600 blocks at 8X with knob changes; output words and the grain engine's random generator equal every block). `--test mosaic`: each program's per-tick code and apply against the firmware's, state compared every tick. |
 | ARP, INTERRUPT, BLOCKS, GLIDE, SEQ A–D (0–19) | unverified (not ported) | The shared chain (input, filters, pitch modulation, reverb, Filter, Mix) with the grain engine silent: dry plus reverb, no effect. |
 | HAZE, TUNNEL, STRUM, PATTERN, WARP A–D (24–43) | unverified (not ported) | As above. |
 | USER 1-A … 4-D (44–59) | the label of the effect saved in the slot | The saved effect with the saved controls; an empty slot keeps the effect already running. |

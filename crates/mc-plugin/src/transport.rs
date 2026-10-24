@@ -44,11 +44,13 @@ impl TransportClock {
         self.playing = host.playing && host.beat.is_some_and(f64::is_finite);
         if let (true, Some(b)) = (host.playing, host.beat.filter(|b| b.is_finite())) {
             let anchored = b + next_block_offset_s * self.tempo / 60.0;
+            // Always follow the host's position (the prediction drifts under tempo
+            // automation); a deviation beyond the tolerance is a jump (loop, locate).
             if !self.anchored || (anchored - self.beat).abs() > JUMP_TOLERANCE_BEATS {
-                self.beat = anchored;
                 self.jumped = true;
                 self.anchored = true;
             }
+            self.beat = anchored;
         }
     }
 

@@ -171,6 +171,12 @@ impl<E: Engine> HostAdapter<E> {
     }
 
     /// Clears all audio state. Pending actions and the bypass state are kept.
+    ///
+    /// Calls [`Engine::reset`], which for `MicrocosmEngine` re-creates the engine and allocates
+    /// (the record buffer, the delay lines): **not real-time safe** for it, so never call this
+    /// on the audio thread with that engine. The plugin resets with
+    /// [`HostAdapter::reset_keeping_engine`] and swaps in a spare engine booted off the audio
+    /// thread (`crates/mc-plugin/src/lib.rs`).
     pub fn reset(&mut self) {
         self.engine.reset();
         self.reset_keeping_engine();

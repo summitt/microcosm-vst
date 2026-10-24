@@ -53,6 +53,9 @@ pub struct EngineStatus {
 }
 
 pub trait Engine: Send {
+    /// Back to the power-on state. Not required to be real-time safe: `MicrocosmEngine`'s
+    /// reset re-creates the engine and allocates, so it must not run on the audio thread (the
+    /// plugin swaps in a spare engine instead, `HostAdapter::reset_keeping_engine`).
     fn reset(&mut self);
     /// Extra delay the engine adds, in 48 kHz samples (constant).
     fn latency(&self) -> u32;
