@@ -487,10 +487,6 @@ impl Run {
         let buf = self.m.reg(Reg::R(1));
         let ret = self.m.reg(Reg::RETS);
         let x = read_i32s(&self.m.read_bytes(buf, 0x80));
-        // The output block as the main process left it in the last block (chain-owned).
-        let out = read_i32s(&self.m.read_bytes(ENGINE + 0x80, 0x80));
-        self.engine.out_l.copy_from_slice(&out[..BLOCK]);
-        self.engine.out_r.copy_from_slice(&out[BLOCK..]);
         let (mut l, mut r) = ([0; BLOCK], [0; BLOCK]);
         self.engine.process(
             &x[..BLOCK].try_into().unwrap(),
