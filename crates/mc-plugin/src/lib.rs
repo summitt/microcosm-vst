@@ -38,8 +38,6 @@ pub struct Microcosm {
     mono_input: bool,
     max_block: usize,
     host_rate: f64,
-    /// Between `initialize` and `deactivate`: a further `initialize` is a state load.
-    active: bool,
     /// The next `reset` follows a state load's `initialize` and keeps the engine playing.
     keep_engine_on_reset: bool,
 }
@@ -58,7 +56,6 @@ impl Default for Microcosm {
             mono_input: false,
             max_block: 0,
             host_rate: 48_000.0,
-            active: false,
             keep_engine_on_reset: false,
         }
     }
@@ -158,12 +155,15 @@ impl Plugin for Microcosm {
             .engine
             .as_ref()
             .is_some_and(|e| e.fits(buffer_config.sample_rate, self.max_block));
+        // A state load while the engine plays: its reset (it follows this) keeps the engine
+        // playing. `initialize` cannot tell an activation from a state load while inactive
+        // (nih-plug's VST3 wrapper runs it for both), so "active" is the engine having
+        // played since the last `deactivate` (`PluginEngine::is_live`), not this call.
+        let live = self.engine.as_ref().is_some_and(PluginEngine::is_live);
         if !fits {
             self.engine = Some(PluginEngine::new(buffer_config.sample_rate, self.max_block));
         }
-        // A state load's reset (it follows this) keeps the engine playing.
-        self.keep_engine_on_reset = fits && self.active;
-        self.active = true;
+        self.keep_engine_on_reset = fits && live;
         if let Some(e) = &self.engine {
             context.set_latency_samples(e.adapter().latency_host_samples());
         }
@@ -200,11 +200,11 @@ impl Plugin for Microcosm {
 
     fn deactivate(&mut self) {
         // Not real time (VST3 setActive(false), CLAP deactivate: main thread): boot the spare a
-        // reset used, so the next activation starts on a fresh engine.
-        self.active = false;
+        // reset used, so the next activation starts on a fresh engine. The reboot stays even
+        // when that activation will rebuild (a new rate): see `PluginEngine::deactivate`.
         self.keep_engine_on_reset = false;
         if let Some(e) = self.engine.as_mut() {
-            e.reboot_spare();
+            e.deactivate();
         }
     }
 

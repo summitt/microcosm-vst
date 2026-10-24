@@ -238,16 +238,47 @@ fn deactivate_reboots_the_spare() {
     play(&mut plugin, 20);
     plugin.reset();
     assert!(!plugin.engine().unwrap().has_booted_spare());
-    // Deactivation is not real time: the spare is booted again there.
+    // The engine plays on, then the host deactivates. Deactivation is not real time: the
+    // spare is booted again there.
+    play(&mut plugin, 20);
     plugin.deactivate();
     assert!(plugin.engine().unwrap().has_booted_spare());
     let id = plugin.engine().unwrap().id();
-    play(&mut plugin, 20);
     // Re-activation with the same config keeps the pair; its reset starts the fresh engine.
     initialize(&mut plugin, 48_000.0, 512);
     assert_eq!(plugin.engine().unwrap().id(), id);
     assert_no_alloc(|| plugin.reset());
     assert_eq!(sample_count(&plugin), booted, "a freshly booted engine after re-activation");
+}
+
+/// The plugin counts as active (a further `initialize` is a state load that keeps the engine)
+/// only once the engine has played since the last activation: nih-plug's VST3 wrapper also
+/// runs `initialize` (then `reset`) for a state load while the plugin is inactive, which must
+/// not make the next activation keep the engine.
+#[test]
+fn an_inactive_state_load_is_not_an_activation() {
+    let (mut plugin, _) = initialized(48_000.0, 512);
+    assert!(!plugin.engine().unwrap().is_live(), "activated, not yet played");
+    play(&mut plugin, 20);
+    assert!(plugin.engine().unwrap().is_live());
+    plugin.deactivate();
+    assert!(!plugin.engine().unwrap().is_live(), "deactivated");
+    // A state load while inactive: `initialize`, then `reset`.
+    initialize(&mut plugin, 48_000.0, 512);
+    assert_no_alloc(|| plugin.reset());
+    assert!(!plugin.engine().unwrap().is_live(), "a state load is not an activation");
+    // The activation that follows resets the engine (its reset is not skipped).
+    initialize(&mut plugin, 48_000.0, 512);
+    assert!(!plugin.engine().unwrap().is_live());
+    assert_no_alloc(|| plugin.reset());
+    let booted = mc_plugin::engine::booted_engine().sample_count;
+    assert_eq!(sample_count(&plugin), booted, "a freshly booted engine after re-activation");
+    // A state load once the engine plays keeps it.
+    play(&mut plugin, 20);
+    let played = sample_count(&plugin);
+    initialize(&mut plugin, 48_000.0, 512);
+    assert_no_alloc(|| plugin.reset());
+    assert_eq!(sample_count(&plugin), played, "a state load while playing keeps the engine");
 }
 
 #[test]

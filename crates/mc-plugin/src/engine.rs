@@ -82,6 +82,10 @@ pub struct PluginEngine {
     spare_booted: bool,
     /// The adapter's engine has processed audio since it booted.
     played: bool,
+    /// Audio was processed since this was built or since [`PluginEngine::deactivate`]: the
+    /// plugin is active and playing, so an `initialize` now is a state load that keeps the
+    /// engine. Only the host's processing sets it, which runs only while active.
+    live: bool,
     id: u64,
     host_rate: f32,
     max_block: usize,
@@ -99,6 +103,7 @@ impl PluginEngine {
             spare: booted_engine(),
             spare_booted: true,
             played: false,
+            live: false,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             host_rate,
             max_block,
@@ -124,6 +129,25 @@ impl PluginEngine {
         }
     }
 
+    /// The plugin is deactivated (not real time): no longer live, and the spare booted again
+    /// if a reset used it ([`PluginEngine::reboot_spare`]).
+    ///
+    /// The reboot is not skipped when the next activation will rebuild the engine anyway
+    /// (a new rate or buffer size): that rate is not known here. VST3 hosts send it with
+    /// `setupProcessing` after `setActive(false)`, before the next `setActive(true)`, and
+    /// rebooting in that `initialize` instead could run on the audio thread (nih-plug also
+    /// calls `initialize` for a state load). The cost is one wasted boot, on the main thread,
+    /// when the rate changes.
+    pub fn deactivate(&mut self) {
+        self.live = false;
+        self.reboot_spare();
+    }
+
+    /// Audio was processed since this was built or deactivated (see `live`).
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
     pub fn adapter(&self) -> &HostAdapter<MicrocosmEngine> {
         &self.adapter
     }
@@ -144,6 +168,7 @@ impl PluginEngine {
         settings: &AdapterSettings,
     ) {
         self.played = true;
+        self.live = true;
         self.adapter
             .process(left, right, transport, controls, actions, settings);
     }
