@@ -7,8 +7,8 @@ use super::layout::{self, Control, FootId, LooperOpt};
 use super::theme;
 use crate::gestures::{press_travel, Footswitches, Gesture, Selector, Shift, ToggleTarget, UiOutput};
 use crate::params::MicrocosmParams;
-use crate::shared::{Shared, UiCommand};
-use mc_dsp::{Effect, LooperState, PresetId, PRESET_COUNT};
+use crate::shared::{Shared, StatusSnapshot, UiCommand};
+use mc_dsp::{Effect, EngineStatus, LooperState, PresetId, PRESET_COUNT};
 use nih_plug::prelude::ParamSetter;
 use nih_plug_egui::egui::{
     self, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
@@ -37,6 +37,8 @@ pub struct Panel {
     shift_down: bool,
     /// The strip's USER-slot effect, read from the store once per selection.
     slot_effect: SlotEffect,
+    /// Turns the `hold` param off after the engine released Hold.
+    hold_sync: HoldSync,
 }
 
 impl Default for Panel {
@@ -54,6 +56,7 @@ impl Default for Panel {
             foot_down: [false; 3],
             shift_down: false,
             slot_effect: SlotEffect::default(),
+            hold_sync: HoldSync::default(),
         }
     }
 }
@@ -85,6 +88,36 @@ pub fn preset_for_variant(current: PresetId, v: u8) -> PresetId {
     PresetId(current.0 / 4 * 4 + v.min(3))
 }
 
+/// The `hold` param change that makes it match the engine (`status`, authoritative), if any:
+/// `(Hold, false)` when the param is on and the engine's Hold is not (released by the engage,
+/// the bypass or a copy, or a request dropped). Never turns the param on.
+pub fn sync_from_status(status: &EngineStatus, hold_param: bool) -> Option<(ToggleTarget, bool)> {
+    (hold_param && !status.hold).then_some((ToggleTarget::Hold, false))
+}
+
+/// [`sync_from_status`] at most once per status the audio thread publishes, and only once the
+/// engine was given the current `hold` param (`hold_sent`). Before that the status is older
+/// than the param, and syncing would undo a click the host has not processed yet (a host that
+/// is not processing publishes nothing new).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HoldSync {
+    /// `StatusSnapshot::buffers` of the status the last sync acted on.
+    synced_at: Option<u32>,
+}
+
+impl HoldSync {
+    pub fn step(&mut self, status: &StatusSnapshot, hold_param: bool) -> Option<(ToggleTarget, bool)> {
+        if status.hold_sent != hold_param || self.synced_at == Some(status.buffers) {
+            return None;
+        }
+        let out = sync_from_status(&status.engine(), hold_param);
+        if out.is_some() {
+            self.synced_at = Some(status.buffers);
+        }
+        out
+    }
+}
+
 impl Panel {
     pub fn show(
         &mut self,
@@ -99,15 +132,21 @@ impl Panel {
         let time = ui.input(|i| i.time) as f32;
         let status = shared.status.load();
         let preset = PresetId(params.preset.value().clamp(0, PRESET_COUNT as i32 - 1) as u8);
+
+        // The engine is the source of truth: Hold it released (engage, bypass, copy) turns the
+        // param off here, on the GUI thread (the audio thread never writes params).
+        if let Some((t, v)) = self.hold_sync.step(&status, params.hold.value()) {
+            self.emit(Some(UiOutput::Toggle(t, v)), setter, knobs);
+        }
         let ctrl = params.controls();
 
         self.flush(shared);
         self.selector_ui(ui, setter, knobs, params, shared, preset, now_ms);
         self.bank_ui(ui, setter, knobs, preset);
-        self.bars_ui(ui, setter, knobs, preset, params.reverse.value(), status.looper);
+        self.bars_ui(ui, setter, knobs, preset, status.reverse, status.looper);
         self.looper_ui(ui, setter, knobs, params, status.looper, time);
         self.shift_ui(ui, shift, now_ms);
-        self.feet_ui(ui, setter, knobs, params, &ctrl, now_ms);
+        self.feet_ui(ui, setter, knobs, params, &ctrl, status.hold, now_ms);
 
         // Hold gestures fire while the button is still down.
         for _ in 0..2 {
@@ -124,7 +163,7 @@ impl Panel {
             self.strip_effect(params, preset),
             &status,
             ctrl.subdivision,
-            params.reverse.value(),
+            status.reverse,
         );
         paint_strip(ui.painter(), &text);
     }
@@ -421,6 +460,7 @@ impl Panel {
         tip.on_hover_text("Tempo follows DAW");
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn feet_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -428,6 +468,7 @@ impl Panel {
         knobs: &Knobs,
         params: &MicrocosmParams,
         ctrl: &mc_dsp::ControlState,
+        engine_hold: bool,
         now_ms: u64,
     ) {
         for (i, f) in [FootId::Left, FootId::Middle, FootId::Right].into_iter().enumerate() {
@@ -448,7 +489,8 @@ impl Panel {
             let (title, sub, active) = match f {
                 FootId::Left => ("TAP", "REC/PLAY/DUB", false),
                 FootId::Middle => ("BYPASS", "", params.bypass.value()),
-                FootId::Right => ("HOLD", "STOP/ERASE", params.hold.value()),
+                // The engine's Hold, not the param: the light shows what is heard.
+                FootId::Right => ("HOLD", "STOP/ERASE", engine_hold),
             };
             let p = ui.painter();
             paint_foot(p, r, self.foot_down[i], active);

@@ -49,6 +49,15 @@ pub struct StatusAtomics {
     pub latency: AtomicU32,
     /// `ControlResolver::overridden_mask()`.
     pub overridden: AtomicU32,
+    /// The engine's Hold sampler is engaged (`EngineStatus::hold`).
+    pub hold: AtomicBool,
+    /// The engine's Reverse (`EngineStatus::reverse`).
+    pub reverse: AtomicBool,
+    /// The `ControlState::hold` the engine was last given: the status above already reflects
+    /// a `hold` param equal to it (the editor syncs the param only then).
+    pub hold_sent: AtomicBool,
+    /// Buffers processed (wrapping): tells the editor a new status arrived.
+    pub buffers: AtomicU32,
 }
 
 /// One consistent-enough read of [`StatusAtomics`] (fields are read individually).
@@ -62,6 +71,23 @@ pub struct StatusSnapshot {
     pub loop_len_s: f32,
     pub latency: u32,
     pub overridden: u32,
+    pub hold: bool,
+    pub reverse: bool,
+    pub hold_sent: bool,
+    pub buffers: u32,
+}
+
+impl StatusSnapshot {
+    /// The engine status this snapshot carries.
+    pub fn engine(&self) -> EngineStatus {
+        EngineStatus {
+            looper: self.looper,
+            loop_pos_s: self.loop_pos_s,
+            loop_len_s: self.loop_len_s,
+            hold: self.hold,
+            reverse: self.reverse,
+        }
+    }
 }
 
 fn looper_from_u8(v: u8) -> LooperState {
@@ -90,6 +116,7 @@ impl StatusAtomics {
         status: &EngineStatus,
         latency: u32,
         overridden: u32,
+        hold_sent: bool,
     ) {
         store_f32(&self.tempo_bpm, ctx.tempo_bpm as f32);
         store_f32(&self.beat, ctx.beat as f32);
@@ -99,6 +126,10 @@ impl StatusAtomics {
         store_f32(&self.loop_len_s, status.loop_len_s);
         self.latency.store(latency, Ordering::Relaxed);
         self.overridden.store(overridden, Ordering::Relaxed);
+        self.hold.store(status.hold, Ordering::Relaxed);
+        self.reverse.store(status.reverse, Ordering::Relaxed);
+        self.hold_sent.store(hold_sent, Ordering::Relaxed);
+        self.buffers.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn load(&self) -> StatusSnapshot {
@@ -111,6 +142,10 @@ impl StatusAtomics {
             loop_len_s: load_f32(&self.loop_len_s),
             latency: self.latency.load(Ordering::Relaxed),
             overridden: self.overridden.load(Ordering::Relaxed),
+            hold: self.hold.load(Ordering::Relaxed),
+            reverse: self.reverse.load(Ordering::Relaxed),
+            hold_sent: self.hold_sent.load(Ordering::Relaxed),
+            buffers: self.buffers.load(Ordering::Relaxed),
         }
     }
 }

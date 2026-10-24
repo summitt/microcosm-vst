@@ -7,6 +7,7 @@ use mc_plugin::adapter::AdapterSettings;
 use mc_plugin::engine::PluginEngine;
 use mc_plugin::transport::HostTransport;
 use mc_plugin::Microcosm;
+use mc_plugin::user_presets::UserPreset;
 use nih_plug::prelude::*;
 use std::cell::Cell;
 
@@ -295,3 +296,253 @@ fn spare_can_be_rebooted_after_a_swap() {
     assert_eq!(e.adapter().engine().sample_count, before);
 }
 
+
+// ---- Hold and Reverse through the whole plugin (Plan 4 Task 6) ----
+
+use mc_plugin::editor::panel::sync_from_status;
+use mc_plugin::gestures::{PresetOpKind, ToggleTarget};
+use mc_plugin::shared::UiCommand;
+
+const BUF: usize = 512;
+
+/// A deterministic noise source (uniform, peak 0.5).
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    }
+}
+
+/// A plugin activated at 48 kHz (`initialize`, then the host's `reset`).
+fn active() -> Microcosm {
+    let (mut plugin, _) = initialized(48_000.0, BUF as u32);
+    plugin.reset();
+    plugin
+}
+
+/// `seconds` of noise (`loud`) or silence through the plugin's `process` path, with the param
+/// values `knobs` and `bypass`; returns the left output.
+fn feed(
+    plugin: &mut Microcosm,
+    knobs: &ControlState,
+    bypass: bool,
+    seconds: f32,
+    noise: &mut Noise,
+    loud: bool,
+) -> Vec<f32> {
+    let n = (seconds * 48_000.0) as usize / BUF;
+    let mut out = Vec::with_capacity(n * BUF);
+    for _ in 0..n {
+        let mut l: Vec<f32> = (0..BUF).map(|_| if loud { noise.next() } else { 0.0 }).collect();
+        let mut r = l.clone();
+        plugin.process_channels(&mut l, &mut r, &STOPPED, knobs, bypass);
+        out.extend_from_slice(&l);
+    }
+    out
+}
+
+fn status(plugin: &Microcosm) -> mc_dsp::EngineStatus {
+    plugin.engine().unwrap().adapter().status()
+}
+
+fn dbfs_peak(x: &[f32]) -> f32 {
+    20.0 * x.iter().fold(1e-30f32, |m, v| m.max(v.abs())).log10()
+}
+
+fn dbfs_rms(x: &[f32]) -> f32 {
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    10.0 * ms.max(1e-30).log10()
+}
+
+fn held() -> ControlState {
+    ControlState {
+        hold: true,
+        ..ControlState::default()
+    }
+}
+
+/// Hold engaged on noise (the param on), playing.
+fn holding(noise: &mut Noise) -> Microcosm {
+    let mut plugin = active();
+    feed(&mut plugin, &ControlState::default(), false, 2.0, noise, true);
+    feed(&mut plugin, &held(), false, 1.0, noise, true);
+    assert!(status(&plugin).hold, "Hold not engaged");
+    plugin
+}
+
+#[test]
+fn hold_param_freezes_the_sound() {
+    let mut noise = Noise(0x401D_0006);
+    let mut tail = |hold: bool| {
+        let mut plugin = active();
+        let c = ControlState {
+            hold,
+            ..ControlState::default()
+        };
+        feed(&mut plugin, &ControlState::default(), false, 3.0, &mut noise, true);
+        feed(&mut plugin, &c, false, 0.5, &mut noise, true);
+        let quiet = feed(&mut plugin, &c, false, 30.0, &mut noise, false);
+        (plugin, quiet)
+    };
+    let (plugin, quiet) = tail(true);
+    assert!(status(&plugin).hold, "status().hold");
+    let at_2s = &quiet[2 * 48_000..3 * 48_000];
+    eprintln!("held: {:.1} dBFS RMS at 2-3 s of silence", dbfs_rms(at_2s));
+    assert!(dbfs_rms(at_2s) > -60.0, "held output after 2 s: {:.1} dBFS", dbfs_rms(at_2s));
+    let at_29s = &quiet[29 * 48_000..];
+    assert!(dbfs_rms(at_29s) > -60.0, "held output at 29 s: {:.1} dBFS", dbfs_rms(at_29s));
+    let (plugin, quiet) = tail(false);
+    assert!(!status(&plugin).hold);
+    let at_29s = &quiet[29 * 48_000..];
+    eprintln!("not held: peak {:.1} dBFS at 29-30 s", dbfs_peak(at_29s));
+    assert!(dbfs_peak(at_29s) < -80.0, "not held at 29 s: {:.1} dBFS", dbfs_peak(at_29s));
+}
+
+#[test]
+fn bypass_releases_hold() {
+    let mut noise = Noise(0x401D_B1A5);
+    let mut plugin = holding(&mut noise);
+    // The param stays on throughout: the editor's sync is what turns it off.
+    let reverse = ControlState {
+        reverse: true,
+        ..held()
+    };
+    feed(&mut plugin, &reverse, false, 0.2, &mut noise, true);
+    feed(&mut plugin, &reverse, true, 0.5, &mut noise, true);
+    assert!(!status(&plugin).hold, "the bypass did not release Hold");
+    assert!(status(&plugin).reverse, "the bypass changed Reverse");
+    feed(&mut plugin, &reverse, false, 0.5, &mut noise, true);
+    assert!(!status(&plugin).hold, "an unchanged hold param engaged Hold again");
+    assert_eq!(
+        sync_from_status(&status(&plugin), true),
+        Some((ToggleTarget::Hold, false))
+    );
+    let snap = plugin.shared().status.load();
+    assert!(snap.hold_sent && !snap.hold, "the editor's status: {snap:?}");
+    reengage_after_release(&mut plugin, &mut noise);
+}
+
+/// After an engine-side release with the param still on, turning the param off and on again
+/// engages Hold (edge-triggered).
+fn reengage_after_release(plugin: &mut Microcosm, noise: &mut Noise) {
+    feed(plugin, &ControlState::default(), false, 0.1, noise, true);
+    assert!(!status(plugin).hold);
+    assert_eq!(sync_from_status(&status(plugin), false), None);
+    feed(plugin, &held(), false, 0.5, noise, true);
+    assert!(status(plugin).hold, "off then on did not engage Hold again");
+    assert_eq!(sync_from_status(&status(plugin), true), None);
+}
+
+#[test]
+fn copy_releases_hold() {
+    let mut noise = Noise(0x401D_C0B1);
+    let mut plugin = holding(&mut noise);
+    plugin
+        .shared()
+        .commands
+        .push(UiCommand::PresetOp(PresetOpKind::Copy))
+        .unwrap();
+    feed(&mut plugin, &held(), false, 0.5, &mut noise, true);
+    assert!(!status(&plugin).hold, "the copy did not release Hold");
+    assert!(
+        plugin.shared().copy_pending.load(std::sync::atomic::Ordering::Relaxed),
+        "the copy did not happen"
+    );
+    assert_eq!(
+        sync_from_status(&status(&plugin), true),
+        Some((ToggleTarget::Hold, false))
+    );
+    // A save is not a copy: it keeps Hold.
+    reengage_after_release(&mut plugin, &mut noise);
+    plugin
+        .shared()
+        .commands
+        .push(UiCommand::PresetOp(PresetOpKind::Save))
+        .unwrap();
+    feed(&mut plugin, &held(), false, 0.5, &mut noise, true);
+    assert!(status(&plugin).hold, "a save released Hold");
+}
+
+/// Ruling P6 (revised): the firmware's user-slot load runs its engine release only while Hold
+/// is off (FUN_080DCE78, `app+0xBB5 == 1 && app+0x58 == 0`), like the factory load: a USER
+/// preset recalled while held keeps Hold.
+#[test]
+fn user_slot_load_keeps_hold() {
+    let mut noise = Noise(0x401D_05E2);
+    let mut plugin = holding(&mut noise);
+    plugin.plugin_params().user_presets.lock().unwrap().slots[1] = Some(UserPreset {
+        effect_preset: PresetId(22),
+        controls: ControlState::default(),
+    });
+    let user = ControlState {
+        preset: PresetId(45),
+        ..held()
+    };
+    feed(&mut plugin, &user, false, 3.0, &mut noise, true);
+    assert_eq!(
+        plugin.engine().unwrap().adapter().engine().layer.loaded,
+        22,
+        "the slot's effect is loaded"
+    );
+    assert!(status(&plugin).hold, "the USER load released Hold");
+}
+
+/// Review Focus 5: a session saved with Hold on engages Hold once the plugin plays, on the
+/// freshly booted engine, capturing new input.
+#[test]
+fn restored_hold_engages_after_boot() {
+    let mut noise = Noise(0x401D_5E55);
+    let mut plugin = active();
+    let booted = plugin.engine().unwrap().adapter().engine().clock.clock.sample_clock;
+    assert!(!status(&plugin).hold, "the boot engaged Hold");
+    let out = feed(&mut plugin, &held(), false, 1.0, &mut noise, true);
+    assert!(status(&plugin).hold, "the restored Hold did not engage");
+    assert!(out.iter().all(|x| x.is_finite()), "non-finite output");
+    let e = plugin.engine().unwrap().adapter().engine();
+    // Engaged on the first block after the boot: the capture is of this session's input.
+    let engaged_at = e.grain.hold_time;
+    assert!(
+        engaged_at == booted,
+        "engaged at {engaged_at}, booted at {booted}"
+    );
+}
+
+#[test]
+fn reverse_param_reaches_engine() {
+    let mut noise = Noise(0x401D_2E5E);
+    let mut plugin = active();
+    let c = ControlState {
+        reverse: true,
+        ..ControlState::default()
+    };
+    feed(&mut plugin, &c, false, 1.0, &mut noise, true);
+    assert!(status(&plugin).reverse, "status().reverse");
+    assert!(plugin.shared().status.load().reverse, "the editor's status");
+    feed(&mut plugin, &ControlState::default(), false, 0.1, &mut noise, true);
+    assert!(!status(&plugin).reverse);
+}
+
+/// The plugin's `process` path (commands, the bypass edge, the release) does not allocate.
+#[test]
+fn process_with_bypass_and_copy_does_not_allocate() {
+    let mut noise = Noise(0x401D_A110);
+    let mut plugin = holding(&mut noise);
+    let mut l: Vec<f32> = (0..BUF).map(|_| noise.next()).collect();
+    let mut r = l.clone();
+    plugin
+        .shared()
+        .commands
+        .push(UiCommand::PresetOp(PresetOpKind::Copy))
+        .unwrap();
+    assert_no_alloc(|| {
+        for bypass in [false, true, true, false] {
+            plugin.process_channels(&mut l, &mut r, &STOPPED, &held(), bypass);
+        }
+    });
+    assert!(!status(&plugin).hold);
+}

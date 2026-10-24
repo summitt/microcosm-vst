@@ -51,7 +51,21 @@ Each preset carries a confidence label; the strip's DSP note shows it for the ef
 | HAZE, TUNNEL, STRUM, PATTERN, WARP A–D (24–43) | unverified (not ported) | As above. |
 | USER 1-A … 4-D (44–59) | the label of the effect saved in the slot | The saved effect with the saved controls; an empty slot keeps the effect already running. |
 
-Not ported in any preset yet: the looper (Plan 6), Hold and Reverse (Plan 4); their controls pass audio through unchanged.
+Not ported in any preset yet: the looper (Plan 6); its controls pass audio through unchanged.
+
+## Hold and Reverse
+
+Hold (the right footswitch, or the `hold` param) and Reverse (a click on the selector, or the `reverse` param) are the firmware's, bit-exact on MOSAIC A–D (`cargo test -p mc-diff --release --test hold_reverse`; `re/findings/hold-reverse-survey.md`). The engine is the source of truth: the HOLD light and the strip's FWD/REV show the engine's state (`status().hold`, `status().reverse`), not the params.
+
+- Hold engages on the `hold` param's off→on edge and freezes what MOSAIC plays: the capture keeps recording for 0.25 s at full level, fades, and stops 8.2 s after the press. A repeated "on" never re-arms the capture.
+- Like the pedal, these release Hold: the engage (not reachable from the plugin), the **bypass** (its rising edge; the pedal's FUN_080DC198), and **COPY** (a selector long press; the pedal's FUN_080D999A, bit-exact against CC 45). Reverse is untouched by both. A save does not release Hold. Preset changes keep Hold, factory or USER (the firmware releases on a load only while Hold is off).
+- After such a release the editor turns the `hold` param off (on the GUI thread; the audio thread never writes params). Until it does, the param reads on while Hold is off; turning it off and on again engages Hold.
+- **Editor closed:** nothing turns the param off after a release. A host lane or generic UI can show Hold on after a bypass or COPY until the editor opens or the param is toggled (Ruling P8).
+- Momentary Hold style: Hold is on while the footswitch is held. The gesture timings (`HOLD_MS` = 800) are the plugin's, not the firmware's (UI only).
+- Session recall: the boot runs with Hold and Reverse off. A session saved with Hold on engages Hold on the first block the host plays, capturing fresh input; a saved Reverse applies on that block too. No engine state is restored.
+- Differences from the pedal:
+  - The plugin's bypass is the host adapter's crossfade, not the firmware's bypass path. The engine stays engaged, so Hold can be engaged while the plugin is bypassed (the pedal drops that request).
+  - A USER slot recall with Hold off: the pedal re-runs the engine's Hold-off setter (12 times, which re-arms the capture). The plugin does the same only when the slot's effect differs from the one running (the engine then loads it, and that load releases). When the effect is already running, the engine loads nothing and the setter does not run. Nothing audible changes with Hold off. This is unproven: the emulator has no SD-card presets.
 
 ## Parameters
 
@@ -72,3 +86,6 @@ Parameter IDs are permanent. See the parameter table in
 10. Audio plays with no clicks at 44.1 kHz and 48 kHz.
 11. Listening: MOSAIC A, B, C and D each change the sound (repeats and grains with Activity and Repeats up); the strip shows "DSP: emulator-matched". Another effect (e.g. ARP A) shows "DSP: ARP not ported yet".
 12. Listening: with Mix at 0 the audio passes dry; duplicate the track without the plugin and flip one track's phase in Live (Utility): the sum is much quieter than either track (it cancels; the input filter's band limit leaves a residue). Louder than one track alone would mean the dry path is inverted.
+13. Listening: on MOSAIC A with Activity up, play a phrase and press HOLD; stop playing. The grains keep playing the frozen phrase (well past 10 s) and the HOLD light stays on; press HOLD again and the sound decays.
+14. Listening: click the selector (FWD/REV); new grains play backwards and the strip shows REV; grains already playing finish in their direction.
+15. With Hold on, press BYPASS twice: Hold is off afterwards (light and param). With Hold on, long-press the selector (COPY): Hold is off. Reverse stays as it was.

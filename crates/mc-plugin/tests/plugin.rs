@@ -27,10 +27,10 @@ fn status_atomics_round_trip() {
         looper: LooperState::Overdubbing,
         loop_pos_s: 1.5,
         loop_len_s: 4.0,
-        hold: false,
-        reverse: false,
+        hold: true,
+        reverse: true,
     };
-    shared.status.store_from(&ctx, &status, 123, 0b101);
+    shared.status.store_from(&ctx, &status, 123, 0b101, true);
     let s = shared.status.load();
     assert_eq!(s.tempo_bpm, 97.5);
     assert_eq!(s.beat, 12.25);
@@ -38,4 +38,10 @@ fn status_atomics_round_trip() {
     assert_eq!(s.looper, LooperState::Overdubbing);
     assert_eq!((s.loop_pos_s, s.loop_len_s), (1.5, 4.0));
     assert_eq!((s.latency, s.overridden), (123, 0b101));
+    assert_eq!((s.hold, s.reverse, s.hold_sent), (true, true, true));
+    assert_eq!(s.engine(), status);
+    shared.status.store_from(&ctx, &EngineStatus { hold: false, reverse: false, ..status }, 0, 0, false);
+    let s = shared.status.load();
+    assert_eq!((s.hold, s.reverse, s.hold_sent), (false, false, false));
+    assert_eq!(s.buffers, 2, "one per store");
 }

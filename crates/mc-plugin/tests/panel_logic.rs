@@ -15,6 +15,10 @@ fn snap(playing: bool, looper: LooperState, pos: f32, len: f32) -> StatusSnapsho
         loop_len_s: len,
         latency: 0,
         overridden: 0,
+        hold: false,
+        reverse: false,
+        hold_sent: false,
+        buffers: 0,
     }
 }
 
@@ -141,4 +145,43 @@ fn bank_and_variant_clicks() {
     // MOSAIC C, click bar 0 -> MOSAIC A; USER 2-C (slot 6 = 50), bar 1 -> USER 2-B.
     assert_eq!(preset_for_variant(PresetId(22), 0), PresetId(20));
     assert_eq!(preset_for_variant(PresetId(50), 1), PresetId(49));
+}
+
+#[test]
+fn hold_param_follows_the_engine() {
+    use mc_plugin::editor::panel::{sync_from_status, HoldSync};
+    use mc_plugin::gestures::ToggleTarget;
+    let status = |hold: bool, reverse: bool| mc_dsp::EngineStatus {
+        looper: LooperState::Off,
+        loop_pos_s: 0.0,
+        loop_len_s: 0.0,
+        hold,
+        reverse,
+    };
+    // The engine released Hold (engage, bypass, copy) with the param still on: turn it off.
+    assert_eq!(sync_from_status(&status(false, false), true), Some((ToggleTarget::Hold, false)));
+    // Agreeing, or the param off: nothing (the sync never turns Hold on, nor touches Reverse).
+    assert_eq!(sync_from_status(&status(true, false), true), None);
+    assert_eq!(sync_from_status(&status(false, true), false), None);
+    assert_eq!(sync_from_status(&status(true, true), false), None);
+    // Only once the engine was given the current param: a click the audio thread has not
+    // processed yet (`hold_sent` still off) is not undone.
+    let s = |hold, hold_sent, buffers| StatusSnapshot {
+        hold,
+        hold_sent,
+        buffers,
+        ..snap(true, LooperState::Off, 0.0, 0.0)
+    };
+    let mut sync = HoldSync::default();
+    assert_eq!(sync.step(&s(false, false, 1), true), None, "not processed yet");
+    assert_eq!(sync.step(&s(true, true, 2), true), None);
+    assert_eq!(sync.step(&s(true, true, 3), false), None, "turned off, not processed yet");
+    // Released: the param goes off, once per published status.
+    assert_eq!(sync.step(&s(false, true, 4), true), Some((ToggleTarget::Hold, false)));
+    // The host processes nothing more and the user turns Hold on again: not undone.
+    assert_eq!(sync.step(&s(false, true, 4), true), None, "the same status again");
+    // The engine never saw the param off (no buffer between), so it stays released: the next
+    // status turns the param off again.
+    assert_eq!(sync.step(&s(false, true, 5), true), Some((ToggleTarget::Hold, false)));
+    assert_eq!(sync.step(&s(true, true, 6), true), None);
 }

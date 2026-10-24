@@ -117,11 +117,11 @@ Wiring (`MicrocosmEngine`):
 | FUN_080DE076 (MIDI), CC **48**, case 0x080DE526 | any CC 48 | `on = (data2 >> 6) != 0` → 0–63 off, 64–127 on (asm 0x080DE09E: R5 = data2 >> 6) [O] | **ported** (Task 3): `ControlState::hold` → `HoldControl::set` in `apply_controls`, edge-triggered |
 | FUN_080DEA88 (normal-mode footswitch slot +8), switch 2, event 0 (press), footswitch mode app+0x678 == 4 | hold style app+0x5C == 0 (toggle): `on = !app+0x58` (0x080DEC2A–0x080DEC36); style 1 (momentary): `on = 1` (R1 still 1 from the style compare, 0x080DEC1E–0x080DEC24) [O] | toggle / on | plugin gesture only (`mc-plugin/src/gestures.rs` maps it to `ControlState::hold`) [O] |
 | FUN_080DEA88, switch 2, event 3 (release), mode 4, style 1 | momentary release | 0 | plugin gesture only |
-| FUN_080DBEEC (engage; CC 102 ≥ 64, footswitch 1) | if app+0x58 == 1 | 0 (R0 still app, 0x080DBF06) [O] | **ported** (Task 3): `MicrocosmEngine::engage` calls `HoldControl::release` when Hold is on. Unreachable today (the engage runs only at the boot, when Hold cannot be on); Task 6's bypass/re-engage case proves it |
-| FUN_080DC198 (bypass; CC 102 < 64, footswitch 1) | always | 0 [O] | not ported (the plugin is never bypassed through the firmware path) |
+| FUN_080DBEEC (engage; CC 102 ≥ 64, footswitch 1) | if app+0x58 == 1 | 0 (R0 still app, 0x080DBF06) [O] | **ported** (Task 3): `MicrocosmEngine::engage` calls `HoldControl::release` when Hold is on. Not reachable from the plugin (the engage runs only at the boot, when Hold cannot be on). **Proven** (Task 6, `engage_while_held_matches_firmware`): the CC handler runs the engage on every CC 102 ≥ 64, engaged or not (FUN_080DE076 case 0x080DE53A), so CC 102 = 127 while held reaches the release. CC 102 off→on cannot reach it: the bypass releases first |
+| FUN_080DC198 (bypass; CC 102 < 64, footswitch 1) | always | 0 [O] | the release only (Task 6): the plugin's bypass rising edge sends `Actions::HOLD_RELEASE`. The rest of FUN_080DC198 is not ported (app+0x66C = 0, the gains' bypass FUN_11A01BA2, the reverb state, the grain fade FUN_080B79B0 and FUN_080B7B66): the plugin bypasses in its host adapter. So there is no parity case for it: CC 102 = 0 drives it in the emulator, but the Rust side has nothing to compare against |
 | FUN_080DCE78 (preset load), factory branch, step 13 | if app+0xBB5 == 1 and app+0x58 == 0 | 0 [O] | **ported** (`ProgramLayer::select`, `normal_mode_ready && !hold.on → HoldControl::release`, the full FUN_080D7BE0(app, 0) with the LED stop) |
-| FUN_080DCE78, user-slot branch (idx ≥ 44) | same condition | FUN_080BB59A(engine, 0) called **12 times** directly; app+0x58 and the LED are not touched [O] | not ported (user slots run no program) |
-| FUN_080D999A (CC 45 "copy preset"; selector long press, event 1, when app+0x4708 == 0) | always | 0 [O] | not ported (plugin copy/save) |
+| FUN_080DCE78, user-slot branch (idx ≥ 44) | same condition: only while Hold is **off** (`if app+0xBB5 == 1 && app+0x58 == 0`, guarding the calls at 0x080DD100) | FUN_080BB59A(engine, 0) called **12 times** directly; app+0x58 and the LED are not touched [O] | not ported as such. A USER recall never releases an engaged Hold (Ruling P6, revised in Task 6; `user_slot_load_keeps_hold` in mc-plugin). With Hold off, the engine's load of the slot's effect releases (the factory branch) when that effect differs from the running one; when it is already running nothing loads and the setter does not run. That re-arm gap is inaudible with Hold off, and unproven (no SD-card presets in the emulator) |
+| FUN_080D999A (CC 45 "copy preset"; selector long press, event 1, when app+0x4708 == 0) | always | 0 [O] | the release (Task 6): the plugin's COPY sends `Actions::HOLD_RELEASE`. **Proven** on MOSAIC A (`copy_while_held_matches_firmware`): CC 45 while held against the action, bit-exact for 3000 blocks after it, then Hold off and on again. The copy's save state (app+0x4708, FUN_080C73C2) changes neither the sound nor the random generator in that run |
 | FUN_080D7D40 (looper-settings apply; from the config/user-preset loads) | if the looper is enabled (config byte 0 == 1) | 0. Otherwise it sets the footswitch mode app+0x678 = 4 (Hold) [O] | Plan 6 |
 
 So **a preset load releases nothing while Hold is on**. Hold persists across a factory preset
@@ -227,8 +227,8 @@ has nothing to do here.
 | engage releases Hold | **ported** | `microcosm.rs` `engage` |
 | the Hold LED's random draws (FUN_080C7830 → the blink, §8) | **ported** | `control/hold.rs` `HoldLed`, `control/tick.rs` `ControlClock::block` |
 | `status().hold` | **ported** (app+0x58) | `engine.rs` `EngineStatus::hold` |
-| user-slot load's 12 × FUN_080BB59A(0) | missing (user slots run no program; not provable in the emulator without SD-card presets) | `presets/layer.rs` `select` else-branch |
-| bypass FUN_080DC198, copy FUN_080D999A releases | Task 6: `HoldControl::release` through `Actions::HOLD_RELEASE` | — |
+| user-slot load's 12 × FUN_080BB59A(0) (Hold off only) | not needed for an engaged Hold; the Hold-off re-arm when the slot's effect is already running is a documented gap (§1.2) | `presets/layer.rs` `select` else-branch |
+| bypass FUN_080DC198, copy FUN_080D999A releases | **ported** (Task 6): `Actions::HOLD_RELEASE` → `MicrocosmEngine::release_hold` (`HoldControl::release`), after the block's control changes; copy proven, bypass not provable (§1.2) | `engine.rs`, `microcosm.rs` `process_words_with`; `mc-plugin/src/lib.rs` |
 | `hold_style` | UI only: firmware uses it only in FUN_080DEA88; the plugin's `Footswitches::right` already turns press/release into `hold` levels | `mc-plugin/src/gestures.rs:101–118` |
 
 ## 2. Reverse, end to end
@@ -572,9 +572,14 @@ Reverse is small enough to share a task with Hold.
 4. Plugin policy when the host turns Hold on before the engage (block < 94) or the firmware drops
    it: `ControlState::hold` would say on while app+0x58 is 0. Re-apply after the engage, or
    mirror the firmware and drop it? **Engine side (Task 3)**: mirrors the firmware: dropped,
-   and `status().hold` reports off (§1.1). The plugin policy is Task 6's.
-5. Should the plugin's Copy/Save Preset action release Hold (FUN_080D999A) and should its bypass
-   release Hold (FUN_080DC198)? Both are firmware behaviour, outside the engine today.
+   and `status().hold` reports off (§1.1). **Plugin (Task 6)**: the plugin boots on the default
+   controls (Hold off), so a restored Hold reaches the engaged engine as an edge on the first
+   host block and engages (`restored_hold_engages_after_boot`). A dropped or released Hold with
+   the param still on is turned off by the editor (`sync_from_status`, on the GUI thread,
+   gated on the audio thread having processed the current param); with the editor closed the
+   param stays on (Ruling P8).
+5. **Settled (Task 6).** The plugin's COPY releases Hold (FUN_080D999A, proven against CC 45) and
+   its bypass rising edge does (FUN_080DC198, the release only). A save does not.
 6. The plugin's gesture thresholds (`HOLD_MS` = 800) differ from the firmware's footswitch (975 ms
    event, 750 ms flag) and selector (650 ms). This is UI only, not bit-exact.
 7. The selector reverse toggle's gates app+0x6A4 (0x0800D460) and app+0x4708 (0x080114C4) are not
@@ -682,8 +687,12 @@ LED (entry 4, §2.5): `HoldLed::ui_update` takes its start clock as `rival`. In 
 no third animation starts while held: Program Changes, every knob and the Time knob, rapid
 toggles, the clock wrap, Reverse (`hold_reverse.rs`). The only other running candidate in the
 fixture, 0x840032E8 (entry 17, started at clock 1008 by FUN_080C7728, 4 cycles), is older and
-stops early. Not covered: any other firmware path that starts an LED animation of the group
-while held, e.g. the bypass, the preset save and the menus. A task that ports such a path while
+stops early. Task 6: the copy (CC 45) with Hold on stays bit-exact, generator included, for
+3000 blocks (`copy_while_held_matches_firmware`). Its release stops the Hold LED, and its save
+state's UI makes no draw in that run. The bypass also releases Hold first, so it cannot pre-empt
+the Hold LED's draws. Whether its own animations draw from the generator is a **known gap**: the
+plugin does not run the firmware's bypass path (§1.2), so nothing after a plugin bypass is
+claimed bit-exact. Still not covered: the preset save and the menus. A task that ports such a path while
 Hold can be on must model that animation's lifetime too (as a further `rival`), or prove it
 starts none. Near the clock wrap, a Hold started just after the wrap would lose to a candidate
 started just before it (the compare is on raw clocks); with only the Reverse LED as a rival
@@ -727,3 +736,26 @@ No tolerance. `mc-dsp` behaviour (`engine_behaviour.rs`):
 - `hold_toggle_storm_stays_bounded` (Review Focus 3): toggled every 10 ms for 10 s, peak 0.77
   (below the clamp 0.966), `status().hold` equal to the last value every block.
 
+## 10. Proof (Task 6)
+
+`cargo test -p mc-diff --release --test hold_reverse`, the same per-block checks as §9:
+- `engage_while_held_matches_firmware`: Hold on by CC 48, then CC 102 = 127 while engaged and
+  held (Rust: `MicrocosmEngine::engage` in the same gap). The engage's `if app+0x58 == 1`
+  release runs on both sides. Then CC 48 off and on again engages Hold. The record buffer is
+  compared at the phase ends.
+- `copy_while_held_matches_firmware`: CC 45 while held against `Actions::HOLD_RELEASE`, 3000
+  blocks, then CC 48 off and on again.
+- `reverse_before_the_engage_matches_a_cold_boot` (carried from Task 4): on a cold boot not yet
+  engaged (app+0x66C = 0), CC 47 = 127 sets app+0x47D0 at once: Reverse has no engage gate in
+  the firmware either. Then the engage and the power-up load: app+0x47D0, app+0x66C, the
+  Reverse LED and every voice's +0x370 match `ControlState::reverse` given to
+  `MicrocosmEngine::new()` on the block of its own engage. In the plugin the boot pre-roll runs
+  on the default controls, so a restored Reverse applies on the first host block, not during
+  the pre-roll.
+
+No tolerance. Behaviour (`mc-dsp` `engine_behaviour.rs`
+`hold_release_action_drops_hold_until_the_next_edge`; `mc-plugin` `tests/engine.rs`): the
+action releases Hold after the block's control changes. An unchanged `hold = true` does not
+engage Hold again; the next off→on edge does. Bypass and COPY release Hold through the plugin,
+and a save does not. A USER recall keeps Hold. The editor's sync helper turns the param off
+after a release.

@@ -40,6 +40,8 @@ pub struct Microcosm {
     host_rate: f64,
     /// The next `reset` follows a state load's `initialize` and keeps the engine playing.
     keep_engine_on_reset: bool,
+    /// The `bypass` param at the last buffer: its rising edge releases Hold.
+    bypass_seen: bool,
 }
 
 impl Default for Microcosm {
@@ -57,6 +59,7 @@ impl Default for Microcosm {
             max_block: 0,
             host_rate: 48_000.0,
             keep_engine_on_reset: false,
+            bypass_seen: false,
         }
     }
 }
@@ -74,8 +77,22 @@ impl Microcosm {
         self.engine.as_mut()
     }
 
-    /// Steps 2-5 of `process`: commands, trigger edges, preset ops/loads, control resolution.
-    fn resolve_controls(&mut self) -> (mc_dsp::ControlState, Actions) {
+    /// The params (the host and the editor set them; `process` reads them).
+    pub fn plugin_params(&self) -> &Arc<MicrocosmParams> {
+        &self.params
+    }
+
+    /// The state shared with the editor (its command queue and the status it shows).
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    /// Steps 2-5 of `process`: commands, trigger edges, preset ops/loads, control resolution,
+    /// from the param values `knobs` (`MicrocosmParams::controls`).
+    fn resolve_controls(
+        &mut self,
+        knobs: &mc_dsp::ControlState,
+    ) -> (mc_dsp::ControlState, Actions) {
         let mut actions = Actions::empty();
         let mut ops = PresetOps::default();
         while let Some(cmd) = self.shared.commands.pop() {
@@ -89,9 +106,12 @@ impl Microcosm {
         actions.insert(a);
         ops.copy |= o.copy;
         ops.save |= o.save;
+        // The pedal's "copy preset" (FUN_080D999A) releases Hold.
+        if ops.copy {
+            actions.insert(Actions::HOLD_RELEASE);
+        }
 
-        let knobs = self.params.controls();
-        let controls = self.presets.step(&knobs, ops, &self.params.user_presets);
+        let controls = self.presets.step(knobs, ops, &self.params.user_presets);
         self.shared
             .copy_pending
             .store(self.presets.copy_pending(), Ordering::Relaxed);
@@ -102,6 +122,59 @@ impl Microcosm {
             self.params.preset_session.store(state);
         }
         (controls, actions)
+    }
+
+    /// `process` once the buffer and the params are read: `knobs` is
+    /// `MicrocosmParams::controls()` and `bypass` the `bypass` param (a parameter for tests,
+    /// which cannot set params or build nih-plug's `Transport`). The mono input copy is done.
+    #[doc(hidden)]
+    pub fn process_channels(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        host: &HostTransport,
+        knobs: &mc_dsp::ControlState,
+        bypass: bool,
+    ) {
+        let (controls, mut actions) = self.resolve_controls(knobs);
+        // The pedal's bypass (FUN_080DC198) releases Hold; Reverse is untouched.
+        if bypass && !self.bypass_seen {
+            actions.insert(Actions::HOLD_RELEASE);
+        }
+        self.bypass_seen = bypass;
+        let (input_gain, output_gain) = self.params.trim_gains();
+        let settings = AdapterSettings {
+            input_gain,
+            output_gain,
+            bypass,
+        };
+        let max_block = self.max_block;
+        let beats_per_frame =
+            host.tempo.unwrap_or(transport::DEFAULT_TEMPO) / 60.0 / self.host_rate;
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+
+        // A buffer over the announced maximum (a host bug) is split; later chunks get an
+        // advanced beat position and no actions.
+        let mut pending = actions;
+        let mut chunk_host = *host;
+        for (l, r) in left.chunks_mut(max_block).zip(right.chunks_mut(max_block)) {
+            engine.process(l, r, &chunk_host, &controls, pending, &settings);
+            pending = Actions::empty();
+            chunk_host.beat = chunk_host
+                .beat
+                .map(|b| b + l.len() as f64 * beats_per_frame);
+        }
+
+        let adapter = engine.adapter();
+        self.shared.status.store_from(
+            &adapter.last_context(),
+            &adapter.status(),
+            adapter.latency_host_samples(),
+            self.presets.overridden_mask(),
+            controls.hold,
+        );
     }
 }
 
@@ -171,6 +244,7 @@ impl Plugin for Microcosm {
         // high must not fire, and the loaded user preset continues with its knob overrides
         // (it reloads only if the preset param differs from the one the session applied).
         self.edges.seed_from(&self.params);
+        self.bypass_seen = self.params.bypass.value();
         let knobs = self.params.controls();
         let store = self
             .params
@@ -195,6 +269,7 @@ impl Plugin for Microcosm {
         }
         // Hosts reset on every processing restart: keep the loaded preset and knob overrides.
         self.edges.seed_from(&self.params);
+        self.bypass_seen = self.params.bypass.value();
         self.presets.reset();
     }
 
@@ -220,46 +295,17 @@ impl Plugin for Microcosm {
             beat: t.pos_beats(),
             playing: t.playing,
         };
-        let (controls, actions) = self.resolve_controls();
-        let (input_gain, output_gain) = self.params.trim_gains();
-        let settings = AdapterSettings {
-            input_gain,
-            output_gain,
-            bypass: self.params.bypass.value(),
-        };
-        let mono_input = self.mono_input;
-        let max_block = self.max_block;
-        let beats_per_frame =
-            host.tempo.unwrap_or(transport::DEFAULT_TEMPO) / 60.0 / self.host_rate;
-        let Some(engine) = self.engine.as_mut() else {
+        if self.engine.is_none() {
             return ProcessStatus::Normal;
-        };
-
-        let channels = buffer.as_slice();
-        if let [left, right, ..] = channels {
-            if mono_input {
+        }
+        let knobs = self.params.controls();
+        let bypass = self.params.bypass.value();
+        if let [left, right, ..] = buffer.as_slice() {
+            if self.mono_input {
                 right.copy_from_slice(left);
             }
-            // A buffer over the announced maximum (a host bug) is split; later chunks get
-            // an advanced beat position and no actions.
-            let mut pending = actions;
-            let mut chunk_host = host;
-            for (l, r) in left.chunks_mut(max_block).zip(right.chunks_mut(max_block)) {
-                engine.process(l, r, &chunk_host, &controls, pending, &settings);
-                pending = Actions::empty();
-                chunk_host.beat = chunk_host
-                    .beat
-                    .map(|b| b + l.len() as f64 * beats_per_frame);
-            }
+            self.process_channels(left, right, &host, &knobs, bypass);
         }
-
-        let adapter = engine.adapter();
-        self.shared.status.store_from(
-            &adapter.last_context(),
-            &adapter.status(),
-            adapter.latency_host_samples(),
-            self.presets.overridden_mask(),
-        );
         ProcessStatus::KeepAlive
     }
 }
