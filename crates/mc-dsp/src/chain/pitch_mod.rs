@@ -337,7 +337,16 @@ impl DepthControl {
     /// place, as the firmware does. `under_budget` is the grain engine's test
     /// `engine+0x5FD4 < engine+0x190` (active voices below the voice budget).
     pub fn tick(&mut self, target: &mut f32, under_budget: bool, pm: &mut PitchMod) {
-        if self.applied == *target || !under_budget {
+        if self.applied == *target {
+            return;
+        }
+        self.step(target, under_budget, pm);
+    }
+
+    /// [`Self::tick`] without the "already applied" test: the firmware's start-up phase runs
+    /// the step every call (re/findings/engine.md §3).
+    pub fn step(&mut self, target: &mut f32, under_budget: bool, pm: &mut PitchMod) {
+        if !under_budget {
             return;
         }
         self.ticks += 1;

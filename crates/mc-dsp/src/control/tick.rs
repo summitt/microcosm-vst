@@ -60,6 +60,12 @@ const MODE_SETTLE: i32 = 4000;
 const MODE_WAIT: i32 = 12_000;
 /// The trails fade-out step (app+0x670, set by the constructor): 1/192000, a fade over 4 s.
 const TRAILS_STEP: f32 = 1.0 / 192_000.0;
+/// The start-up phase ends at the first mode tick at or after this sample clock.
+pub const STARTUP_END: u32 = 1000;
+/// The end of the start-up fades the effect path in: the engine input and output and the effect
+/// output gains to unity at this step (0x83127), the engine's own fade at 0x83126 (0x118026B8).
+const STARTUP_RAMP: i32 = 0x8_3127;
+const STARTUP_FADE: i32 = 0x8_3126;
 
 /// The period multiplier of subdivision `sub` (1/4 → 4, ... 8X → 0.125).
 pub fn multiplier(sub: u8) -> f32 {
@@ -128,6 +134,9 @@ pub struct Clock {
     /// The host drives the clock ([`ControlClock::follow_host`]); not a firmware field. The
     /// sample-clock wrap then keeps `clock − origin` (the firmware does not: §2.2 of the note).
     pub host_driven: bool,
+    /// The start-up phase [byte 0x0800D0F2]: set by the normal-mode entry on the first tick,
+    /// cleared by the first mode tick at or after [`STARTUP_END`] (re/findings/engine.md §3).
+    pub startup: bool,
 }
 
 impl Default for Clock {
@@ -161,6 +170,7 @@ impl Clock {
             steps: 1,
             step: 0,
             host_driven: false,
+            startup: false,
         }
     }
 
@@ -190,7 +200,7 @@ impl Clock {
     }
 
     /// FUN_080D7734 mode 2: `period`, and pulse 0 now (at `clock_at_tick`).
-    fn restart_period(&mut self, period: u32) {
+    pub fn restart_period(&mut self, period: u32) {
         if period == 0 || period >= PERIOD_LIMIT {
             return;
         }
@@ -228,8 +238,11 @@ impl Clock {
 
     /// FUN_080E087C, which every preset apply calls: the engine's tempo lengths from one step
     /// period (`pulse × 24 × multiplier`) and every voice's repeat interval from
-    /// `period × multiplier`. (Its two module-enable requests are the main process's, Task 15.)
+    /// `period × multiplier`, after its module-enable requests (FUN_11A01742 on the looper and
+    /// the engine; the main process applies them at its next block, Task 15; the looper's is
+    /// not modelled, Plan 6).
     pub fn sync_engine(&self, e: &mut GrainEngine) {
+        e.enable_request = 1;
         e.set_tempo_length(self.pulse * 24.0 * self.multiplier);
         e.set_interval_all(f2i(u2f(self.period) * self.multiplier));
     }
@@ -480,11 +493,17 @@ pub struct LayerClock<'a> {
 /// The preset layer's places in the mode tick (Task 14, `crate::presets::ProgramLayer`). Both
 /// do nothing by default.
 pub trait PresetLayer {
+    /// The start of every mode-tick call (FUN_080DED5C's first step: the normal-mode entry on
+    /// the very first call, Task 15).
+    fn mode_tick_start(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
     /// The pending preset load check (FUN_080DD626) in every mode-tick call's preamble.
     fn pending_load(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
     /// FUN_080D6C96 in mode-tick case 2 (once per tick): the pending apply, the onset trigger
     /// and the preset's per-tick callback.
     fn control_tick(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
+    /// Mode-tick case 3 (a subdivision change): the second LFO follows the step period
+    /// (FUN_080C0E48, Task 15).
+    fn tempo_sync(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
 }
 
 /// No preset layer.
@@ -689,6 +708,7 @@ impl ControlClock {
 
     /// One call of the normal-mode tick FUN_080DED5C: the preamble, then `case`.
     fn mode_tick(&mut self, case: u8, m: &mut TickModules<'_>, layer: &mut dyn PresetLayer) {
+        layer.mode_tick_start(&mut self.layer_clock(), m);
         self.reverb.tick(self.clock.sample_clock, m.reverb, m.gains);
         if self.clock.wrapped {
             if !self.hold {
@@ -704,16 +724,41 @@ impl ControlClock {
         m.reverb
             .follow_mod_depth(self.depth.applied, m.gains.reverb_mode);
         self.govern(m);
+        if self.clock.startup {
+            self.startup_tick(m);
+            return;
+        }
         match case {
             0 => self.clock.step_clock(),
             2 => {
                 layer.control_tick(&mut self.layer_clock(), m);
                 self.cutoff.tick(m.knobs.filter_cutoff, m.filter);
             }
-            // 1: the looper's beat sync (Plan 6); 3: the engine delay's tempo sync, off in
-            // MOSAIC (re/findings/control-tick.md §2.6).
+            // 3: the second LFO's period (the engine delay's tempo sync is off in MOSAIC, and
+            // the tap history is not modelled: re/findings/control-tick.md §2.6).
+            3 => layer.tempo_sync(&mut self.layer_clock(), m),
+            // 1: the looper's beat sync (Plan 6).
             _ => {}
         }
+    }
+
+    /// The start-up phase's end of the mode tick (FUN_080DED5C, after the governor), which
+    /// replaces the case: every call requests the onsets cleared; the first call at or after
+    /// [`STARTUP_END`] unmutes, fades the effect path in, starts the reverb sequence (state 2)
+    /// and ends the phase. (Its knob reset FUN_080D5D42, which makes the next pot scan read
+    /// every knob, is the engine's boot; the looper's request is Plan 6's.)
+    fn startup_tick(&mut self, m: &mut TickModules<'_>) {
+        m.engine.request_clear_onsets();
+        if self.clock.sample_clock < STARTUP_END {
+            return;
+        }
+        m.gains.set_muted(false);
+        m.gains.engine_in.set(i32::MAX, STARTUP_RAMP);
+        m.gains.engine_out.set(i32::MAX, STARTUP_RAMP);
+        m.gains.fx_out.set(i32::MAX, STARTUP_RAMP);
+        m.engine.set_fade(false, STARTUP_FADE);
+        self.set_reverb_state(2, m.reverb);
+        self.clock.startup = false;
     }
 
     /// What the preset layer sees of the tick's state.
@@ -731,7 +776,7 @@ impl ControlClock {
         let e = &mut *m.engine;
         let mut load = 0;
         let target = m.knobs.looper_speed;
-        if self.looper_glide.speed == target {
+        if self.looper_glide.speed == target && !self.clock.startup {
             if self.looper_glide.speed.to_bits() != 1.0f32.to_bits()
                 && self.looper.flags[0]
                 && load < 4
@@ -750,10 +795,10 @@ impl ControlClock {
         if FAST_STEP >= self.clock.scaled_period {
             load += 2;
         }
-        if self.depth.applied != m.knobs.mod_depth {
+        if self.depth.applied != m.knobs.mod_depth || self.clock.startup {
             load += 1;
             let under = e.under_budget();
-            self.depth.tick(&mut m.knobs.mod_depth, under, m.pitch_mod);
+            self.depth.step(&mut m.knobs.mod_depth, under, m.pitch_mod);
         }
         load += 2;
         if self.looper.flags.iter().any(|&f| f) {

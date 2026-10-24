@@ -270,8 +270,13 @@ impl GrainEngine {
 
     /// FUN_080BF8CC: `length_scaled = len_req of voice length_voice, times x`.
     fn scale_length(&mut self, x: f32) {
-        let v = &self.voices[self.length_voice as usize];
-        self.length_scaled = f2u(u2f(v.len_req) * x);
+        // Unchecked in the firmware; a voice index past the 12 leaves the length unchanged.
+        if let Some(v) = usize::try_from(self.length_voice)
+            .ok()
+            .and_then(|i| self.voices.get(i))
+        {
+            self.length_scaled = f2u(u2f(v.len_req) * x);
+        }
     }
 
     /// FUN_080BF22C: one voice's defaults (forward, synced length of division 5, 1x, open
@@ -286,10 +291,14 @@ impl GrainEngine {
         if index < VOICES as i32 {
             self.set_sync_division(index as usize, 5);
         }
-        // FUN_080BF024: that voice takes its division's tempo length again (unchecked).
+        // FUN_080BF024: that voice takes its division's tempo length again (unchecked in the
+        // firmware; an index byte past the 12 voices, which the first process never assigns,
+        // is skipped here instead of indexing out of bounds).
         let i = index as usize;
-        let x = self.tempo_word(self.voices[i].sync_div);
-        self.voices[i].set_length_samples(x);
+        if i < VOICES {
+            let x = self.tempo_word(self.voices[i].sync_div);
+            self.voices[i].set_length_samples(x);
+        }
         let v = &mut self.voices[k];
         v.speed_req = 0;
         v.filter.set_cutoff(1.0);
@@ -490,6 +499,31 @@ impl GrainEngine {
         }
     }
 
+    /// FUN_080BC2AC: the grain window shape code (the Shape knob, app+0x60) of every voice
+    /// (FUN_080B8318: voice+0x428).
+    pub fn set_window_all(&mut self, code: u32) {
+        for v in &mut self.voices {
+            v.window_req = code;
+        }
+    }
+
+    /// The module housekeeping of the main process (FUN_11A016E4, then FUN_11A01714): a
+    /// disable request clears [`GrainEngine::enabled`], an enable request sets it (and
+    /// [`GrainEngine::started`]).
+    pub fn apply_module_requests(&mut self) {
+        if self.disable_request != 0 {
+            self.enabled = 0;
+            self.disable_request = 0;
+        }
+        if self.enable_request != 0 {
+            if self.started == 0 {
+                self.started = 1;
+            }
+            self.enable_request = 0;
+            self.enabled = 1;
+        }
+    }
+
     /// FUN_080BB6BA: the requested onset lag of every voice.
     pub fn set_onset_lag(&mut self, lag: u8) {
         for v in &mut self.voices {
@@ -622,7 +656,9 @@ impl GrainEngine {
             return NO_VOICE;
         }
         let mut found = NO_VOICE;
-        for k in first..end {
+        // The firmware does not check the range (a voice past the 12 reads other memory); the
+        // port searches only real voices, so a bad argument cannot panic in the audio path.
+        for k in first.max(0)..end.min(VOICES as i32) {
             let v = &self.voices[k as usize];
             if v.active == 0 && v.state == STATE_DONE && found == NO_VOICE {
                 found = k;

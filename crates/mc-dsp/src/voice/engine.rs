@@ -108,6 +108,12 @@ pub struct GrainEngine {
     pub scratch: [u8; SCRATCH_LEN],
     /// The module is enabled; when 0 the process passes its input through [+0x3D].
     pub enabled: u8,
+    /// Module requests the main process applies at its next block (FUN_11A01714 /
+    /// FUN_11A016E4): enable [+0x20] (FUN_11A01742, from the tempo sync FUN_080E087C),
+    /// disable [+0x21], and enabled at least once [+0x22].
+    pub enable_request: u8,
+    pub disable_request: u8,
+    pub started: u8,
     /// The engine's output block [+0x80 left, +0xC0 right].
     pub out_l: [Fr32; BLOCK],
     pub out_r: [Fr32; BLOCK],
@@ -258,6 +264,9 @@ impl GrainEngine {
             launchers: Default::default(),
             scratch: [0; SCRATCH_LEN],
             enabled: 0,
+            enable_request: 0,
+            disable_request: 0,
+            started: 0,
             out_l: [0; BLOCK],
             out_r: [0; BLOCK],
             steal_voice: 0,
@@ -635,10 +644,14 @@ impl GrainEngine {
         } else {
             (self.feedback_from, mul_fr_t(fb, self.feedback_xfade))
         };
-        // The firmware indexes the voice unchecked; the indexes are voice numbers.
-        let v = &self.voices[src as usize];
-        let l = mul_fr_t(v.out_l[i].wrapping_shl(1), amount);
-        let r = mul_fr_t(v.out_r[i].wrapping_shl(1), amount);
+        // The firmware indexes the voice unchecked; the indexes are voice numbers. One past the
+        // 12 (a bad setter argument or restored state) feeds silence instead of panicking.
+        let (out_l, out_r) = usize::try_from(src)
+            .ok()
+            .and_then(|k| self.voices.get(k))
+            .map_or((0, 0), |v| (v.out_l[i], v.out_r[i]));
+        let l = mul_fr_t(out_l.wrapping_shl(1), amount);
+        let r = mul_fr_t(out_r.wrapping_shl(1), amount);
         let (fl, fr) = self.delay.filter.process_sample(l, r);
         self.delay.filter_out = [fl, fr];
         if self.feedback_req == self.feedback_voice {
@@ -758,6 +771,27 @@ mod tests {
         assert_eq!((e.onsets.age[0], e.onsets.valid[0]), (50, 1));
         e.process(&[0; BLOCK], &[0; BLOCK], 1101, &mut l, &mut r);
         assert_eq!(e.onsets.valid[0], 0);
+    }
+
+    /// Firmware-unchecked voice indexes (a bad argument or restored state) must not panic in
+    /// the audio path.
+    #[test]
+    fn out_of_range_voice_indexes_do_not_panic() {
+        let mut e = GrainEngine::new();
+        e.enabled = 1;
+        e.initialized = 1;
+        e.voice_budget = 12;
+        for v in &mut e.voices {
+            v.state = STATE_DONE;
+        }
+        assert_eq!(e.find_idle_voice(-3, 40), 0);
+        e.feedback_from = 50;
+        e.feedback_voice = -2;
+        e.feedback = 0x4000_0000;
+        let (mut l, mut r) = ([0; BLOCK], [0; BLOCK]);
+        e.process(&[0; BLOCK], &[0; BLOCK], 64, &mut l, &mut r);
+        e.length_voice = 99;
+        e.reset_defaults(80);
     }
 
     #[test]

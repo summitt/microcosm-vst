@@ -136,6 +136,18 @@ pub fn boot_with_mmr(elf: &Path, mmr: Box<dyn MmrHandler>) -> anyhow::Result<Mac
 /// Runs a [`prepare`]d machine to the post-init state. On error the machine is left where it
 /// stopped (for diagnosis).
 pub fn run(m: &mut Machine) -> anyhow::Result<()> {
+    run_init(m)?;
+    // The first 1 ms tick after the scheduler starts: the control layer enters normal mode
+    // (power-up preset, knob state) before anything else can reach it, as on the pedal.
+    timer_tick(m).context("first RTOS timer tick (FUN_080e0bf0)")?;
+    settle_pots(m).context("power-up pot scan")?;
+    Ok(())
+}
+
+/// The first part of [`run`]: the C startup, `main` and Init_Task, stopping before the first
+/// timer tick (the power-on state of the control layer: no mode entered, no tick run, sample
+/// clock 0).
+pub fn run_init(m: &mut Machine) -> anyhow::Result<()> {
     m.run_until(START_SCHEDULER, STARTUP_BUDGET)
         .context("C startup and main (entry -> vTaskStartScheduler)")?;
     // Run Init_Task on the stack FreeRTOS allocated for it: the newest task, pxCurrentTCB.
@@ -149,10 +161,6 @@ pub fn run(m: &mut Machine) -> anyhow::Result<()> {
     m.set_reg(Reg::FP, 0);
     m.call(INIT_TASK, &[0], INIT_TASK_BUDGET)
         .context("Init_Task (FUN_080e0d68)")?;
-    // The first 1 ms tick after the scheduler starts: the control layer enters normal mode
-    // (power-up preset, knob state) before anything else can reach it, as on the pedal.
-    timer_tick(m).context("first RTOS timer tick (FUN_080e0bf0)")?;
-    settle_pots(m).context("power-up pot scan")?;
     Ok(())
 }
 

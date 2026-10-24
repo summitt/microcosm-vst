@@ -1077,6 +1077,8 @@ pub const CLOCK_WRAPPED: u32 = 0x1190_2FF8;
 pub const GOVERNOR_LOAD: u32 = 0x0800_D44C;
 pub const GOVERNOR_MAX_INDEX: u32 = 0x0800_D450;
 pub const LOOPER_GLIDE: u32 = 0x0800_D58C;
+/// The start-up phase flag (FUN_080DED5C).
+pub const STARTUP: u32 = 0x0800_D0F2;
 pub const LOOPER_GLIDE_TICKS: u32 = 0x1180_2DA8;
 pub const DEPTH_TICKS: u32 = 0x1180_2DB0;
 pub const CUTOFF_GLIDE_TICKS: u32 = 0x0801_20A8;
@@ -1129,6 +1131,7 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
         steps,
         step: word(&app, 0x314),
         host_driven: false,
+        startup: flag(read(STARTUP, 1)[0]),
     };
     let looper = read(LOOPER, 0x330);
     let speed40 = (i64::from(looper[0x218] as i8) << 32) | i64::from(word(&looper, 0x214) as u32);
@@ -1365,4 +1368,143 @@ pub fn decode_program_layer(read: impl Fn(u32, usize) -> Vec<u8>) -> ProgramLaye
         l.mosaic_mut().variant = p.variant();
     }
     l
+}
+
+/// The audio object's bytes [`decode_engine`] reads: up to the end of the Space ramps (the
+/// gains' extent covers every chain field).
+const AUDIO_OBJ_LEN: usize = GAINS_LEN;
+/// Knob objects (pointers to their structs): the value `x` is at +0x8, the zone at +0x1C.
+const KNOB_ACTIVITY: u32 = 0x0800_40FC;
+const KNOB_REPEATS: u32 = 0x0800_4104;
+const KNOB_FILTER: u32 = 0x0800_4108;
+const KNOB_MIX: u32 = 0x0800_410C;
+const KNOB_SHAPE: u32 = 0x0800_4110;
+const KNOB_SPACE: u32 = 0x0800_4114;
+const KNOB_LOOP_LEVEL: u32 = 0x0800_4118;
+/// The last all-pass's feedback words (globals, the reverb's).
+const ALLPASS_BACK: u32 = 0x1190_32B4;
+
+/// The whole engine ([`mc_dsp::MicrocosmEngine`], re/findings/engine.md) from a byte source
+/// `read(addr, len)` of a running firmware: every module's decoder above (input stage, band
+/// filters obj+0x164C / +0x1700 / +0x173C, envelope follower, grain engine with its record
+/// buffer and delay lines, global pitch modulation with its line, reverb with its lines,
+/// resonant filter, gains, control clock, program layer), the knob state (the knobs' values
+/// as `ControlState`, the targets the tick and the programs read, Shape's zone), the looper
+/// routing bytes, the relay timer and the sample counter. The boot is over (no boot step
+/// pending). Controls the firmware does not hold as knobs (the Shift layer, toggles) keep
+/// `ControlState`'s defaults; they never differ from the decoded state unless a test changes
+/// them.
+pub fn decode_engine(read: impl Fn(u32, usize) -> Vec<u8>) -> mc_dsp::MicrocosmEngine {
+    use mc_dsp::control::knobs::KnobTargets;
+    use mc_dsp::microcosm::{Boot, FxBuffer, Relay, Routing};
+    let obj = read(AUDIO_OBJ, AUDIO_OBJ_LEN);
+    let app = read(APP, APP_LEN);
+    let w = |addr: u32| word(&read(addr, 4), 0) as u32;
+    let flag = |off: usize| match obj[off] {
+        0 => false,
+        1 => true,
+        v => panic!("engine: byte obj+{off:#x} is {v}, not a flag"),
+    };
+    let band = |off: usize| decode_band_filter(&obj[off..off + BAND_FILTER_LEN]);
+    let lines_at = w(AUDIO_OBJ + 0x1118);
+    let lines = read(lines_at, REVERB_LINES_LEN);
+    let pm = 0x238;
+    let pm_line = 0x14_0000;
+    let rec = w(ENGINE + ENGINE_RECORD_PTR as u32);
+    let engine_bytes = read(ENGINE, ENGINE_LEN);
+    let mut grain = decode_grain_engine(
+        &engine_bytes,
+        &read(RNG_STATE, RNG_STATE_LEN),
+        &decode_engine_globals(&read),
+        &read(rec, 2 * RECORD_LEN as usize * 4),
+        &read(DELAY_LINES[0], 4 * LINE_LEN),
+        &read(DELAY_LINES[1], 4 * LINE_LEN),
+    );
+    grain.enable_request = engine_bytes[0x20];
+    grain.disable_request = engine_bytes[0x21];
+    grain.started = engine_bytes[0x22];
+    let fx_ptr = w(AUDIO_OBJ + 0xFD4);
+    let fx_buffer = if fx_ptr == ENGINE + 0x80 {
+        FxBuffer::Engine
+    } else {
+        FxBuffer::Scratch
+    };
+    let clock = decode_control_clock(&read);
+    let layer = decode_program_layer(&read);
+    let knob = |k: u32| f32::from_bits(w(w(k) + 8));
+    let shape_zone = w(w(KNOB_SHAPE) + 0x1C) as u16;
+    assert!(shape_zone < 4, "Shape zone {shape_zone}");
+    let gains = decode_gains(&obj);
+    let subdivision = [
+        mc_dsp::Subdivision::Quarter,
+        mc_dsp::Subdivision::Half,
+        mc_dsp::Subdivision::Tap,
+        mc_dsp::Subdivision::Double,
+        mc_dsp::Subdivision::Quad,
+        mc_dsp::Subdivision::Octuple,
+    ][usize::from(clock.clock.subdivision.expect("subdivision applied"))];
+    let controls = mc_dsp::ControlState {
+        activity: knob(KNOB_ACTIVITY),
+        shape: knob(KNOB_SHAPE),
+        filter: knob(KNOB_FILTER),
+        mix: knob(KNOB_MIX),
+        repeats: knob(KNOB_REPEATS),
+        space: knob(KNOB_SPACE),
+        loop_level: knob(KNOB_LOOP_LEVEL),
+        subdivision,
+        preset: PresetId(layer.loaded as u8),
+        ..mc_dsp::ControlState::default()
+    };
+    let knobs = KnobTargets {
+        activity: controls.activity,
+        repeats: controls.repeats,
+        shape: word(&app, 0x60) as u8,
+        filter_cutoff: float(&app, 0x4760),
+        resonance: float(&app, 0x4B20),
+        mod_rate: float(&app, 0x4B28),
+        mod_depth: float(&app, 0x476C),
+        space: gains.space,
+        reverb_mode: clock.reverb.requested,
+        mix: gains.mix,
+        fx_volume: float(&app, 0x4B34),
+        loop_level: controls.loop_level,
+        loop_fade: float(&app, 0x4788),
+        looper_speed: float(&app, 0x4798),
+        subdivision: clock.clock.subdivision.unwrap(),
+        ..KnobTargets::default()
+    };
+    let mut e = mc_dsp::MicrocosmEngine::new();
+    e.input = decode_input_stage(&read(INPUT_FIR_STATES, 2 * INPUT_FIR_STATE_LEN), &obj);
+    e.input_filter = band(0x164C);
+    e.envelope = decode_envelope_follower(&obj);
+    e.engine_filter = band(0x1700);
+    e.post_filter = band(0x173C);
+    *e.grain = grain;
+    e.pitch_mod = decode_pitch_mod(
+        &obj[pm..pm + PITCH_MOD_LEN],
+        &lines[pm_line..pm_line + PITCH_MOD_DELAY_LEN],
+    );
+    *e.reverb = decode_reverb(&obj, &lines, &read(ALLPASS_BACK, 8));
+    e.filter = decode_resonant_filter(&obj[0x1190..0x1190 + RESONANT_FILTER_LEN]);
+    e.gains = gains;
+    e.clock = clock;
+    e.layer = layer;
+    e.knob_layer.shape_zone = shape_zone as u8;
+    e.knobs = knobs;
+    e.controls = controls;
+    e.host = controls;
+    e.routing = Routing {
+        pre_fx_looper: flag(0xFE0),
+        post_fx_looper: flag(0xFE1),
+        looper_into_fx: flag(0xFE4),
+        skip_post_filter: flag(0xFE6),
+    };
+    e.relay = Relay {
+        settling: flag(0x10EC),
+        since: word(&obj, 0x10F0) as u32,
+    };
+    e.sample_count = word(&obj, 0x234) as u32;
+    e.fx_buffer = fx_buffer;
+    e.boot = Boot::default();
+    e
 }

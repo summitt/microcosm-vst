@@ -152,6 +152,11 @@ pub struct Mosaic {
     pub state: MosaicState,
 }
 
+/// `variant` (0 = A … 3 = D) as a table index; above 3 reads as D.
+fn variant_index(variant: u8) -> usize {
+    usize::from(variant.min(3))
+}
+
 /// FUN_080E2B04(n, x): `min(f2i((n - 1) x + 0.5), n - 1)`, a knob as a count 0..n-1.
 pub fn knob_count(n: i32, x: f32) -> i32 {
     let p = n - 1;
@@ -178,9 +183,15 @@ impl Mosaic {
         }
     }
 
+    /// The variant as a table index. `variant` is public (a restored state sets it): one
+    /// above 3 is read as D rather than indexing past the tables in the audio path.
+    fn variant_index(&self) -> usize {
+        variant_index(self.variant)
+    }
+
     /// The speed set of the variant (one speed mode per voice).
     pub fn speed_set(&self) -> [u32; VOICES] {
-        SPEED_SETS[usize::from(self.variant)]
+        SPEED_SETS[self.variant_index()]
     }
 
     /// `1 - min(elapsed(clock, t) / window, 1)` (FUN_8C049834 and FUN_8C04978C): 1 at `t`,
@@ -341,7 +352,7 @@ impl Mosaic {
 
 impl PresetProgram for Mosaic {
     fn steps(&self) -> u32 {
-        STEPS[usize::from(self.variant)]
+        STEPS[self.variant_index()]
     }
 
     /// 0x8C048D94 (A) / 0x8C048F40, 0x8C048FE4, 0x8C049088 (B–D, through 0x8C049134).
@@ -386,7 +397,7 @@ impl PresetProgram for Mosaic {
         }
         if st.step != st.step_applied {
             st.step_applied = st.step;
-            for (i, &s) in SPEED_SETS[usize::from(self.variant)].iter().enumerate() {
+            for (i, &s) in SPEED_SETS[variant_index(self.variant)].iter().enumerate() {
                 ctx.engine.set_speed_mode(i, s);
             }
             if ctx.control.onset && ctx.control.menu_flag == 0 && !trigger {
@@ -526,6 +537,16 @@ impl PresetProgram for Mosaic {
 mod tests {
     use super::*;
     use crate::presets::{program_for, ProgramLayer, DESCRIPTOR_STEPS};
+
+    #[test]
+    fn a_variant_out_of_range_reads_as_d() {
+        let m = Mosaic {
+            variant: 7,
+            ..Mosaic::new(0)
+        };
+        assert_eq!(m.speed_set(), Mosaic::new(3).speed_set());
+        assert_eq!(m.steps(), Mosaic::new(3).steps());
+    }
 
     /// The decimal constants give the binary32 immediates the step code loads.
     #[test]

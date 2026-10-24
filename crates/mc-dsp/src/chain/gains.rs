@@ -163,7 +163,7 @@ pub struct Gains {
     pub wet_scale: f32,
     /// Mix law: scale of the dry target (obj+0x04, float; 1.0 from the constructor).
     pub dry_scale: f32,
-    /// Mix law input `m` (obj+0x10, float): 0 dry only ... 1 wet only.
+    /// Mix law input `m` (obj+0x10, float): 0 wet only ... 1 dry only (both full at 0.5).
     pub mix: f32,
     /// Wet gain (obj+0x18C / +0x190 / +0x194; buffer obj+0x198).
     pub wet: Ramp,

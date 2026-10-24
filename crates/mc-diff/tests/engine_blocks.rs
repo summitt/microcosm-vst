@@ -1,0 +1,386 @@
+//! `MicrocosmEngine` (`mc_dsp::microcosm`, re/findings/engine.md) against the firmware's whole
+//! block: the main process FUN_11A02F48 with the control tick around it.
+//!
+//! - `engine_blocks_match_firmware_from_snapshot`: every module's state decoded from the
+//!   `mosaic-a` fixture ([`decode_engine`]), then 3000 blocks of noise in both, the knobs
+//!   (CC 6, 7, 8, 9, 11, 12) moved to fresh seeded values every 500 blocks (as MIDI on the
+//!   firmware, as `ControlState` values `v / 127` in Rust): the output words are bit-exact.
+//! - `engine_cold_start_matches_mc_ref`: `MicrocosmEngine::new()` against the firmware from
+//!   its boot, the same silent pre-roll and 10 s of test signal in both: bit-exact.
+//!
+//! Both feed the Rust engine through `Engine::process_block` (f32 in and out: a codec word `w`
+//! is `w / 2^23`), with the DAW's left channel on the firmware's second codec word.
+//!
+//! Debugging aid: `ENGINE_DEEP=<n>` compares the modules' state after every block from the
+//! `n`-th block the test runs on (slow) and names the first module that differs.
+
+use bfin_emu::audio::{self, FRAMES};
+use bfin_emu::{midi, Machine};
+use mc_diff::decode::{
+    decode_band_filter, decode_control_clock, decode_engine, decode_engine_globals,
+    decode_envelope_follower, decode_gains, decode_grain_engine_into, decode_pitch_mod,
+    decode_program_layer, decode_resonant_filter, grain_engine_field_bits, AUDIO_OBJ,
+    BAND_FILTER_LEN, ENGINE, ENGINE_LEN, GAINS_LEN, PITCH_MOD_DELAY_LEN, PITCH_MOD_LEN,
+    RESONANT_FILTER_LEN, RNG_STATE, RNG_STATE_LEN,
+};
+use mc_diff::{elf, mosaic_a, noise_block};
+use mc_dsp::chain::input::{f32_to_word, word_to_f32};
+use mc_dsp::voice::GrainEngine;
+use mc_dsp::{Actions, BlockContext, ControlState, Engine, MicrocosmEngine, BLOCK};
+
+/// The host context of the parity runs: the firmware's default tempo, transport stopped.
+const CTX: BlockContext = BlockContext {
+    tempo_bpm: 120.0,
+    beat: 0.0,
+    playing: false,
+    jumped: false,
+};
+/// The looper module (its output block at +0x80 / +0xC0 must stay silent: the looper is not
+/// ported, and stopped it outputs nothing).
+const LOOPER: u32 = 0x0800_C480;
+
+/// Blocks [`run_block`] has run in this process (for `ENGINE_DEEP`).
+static BLOCKS_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A deterministic generator for the knob values and the test signal.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as u32
+    }
+
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+
+    fn unit(&mut self) -> f64 {
+        f64::from(self.next()) / f64::from(1u32 << 31)
+    }
+}
+
+/// Sets knob CC `cc` to `v` on the firmware (MIDI) and in `c` (`v / 127`).
+fn set_knob(m: &mut Machine, c: &mut ControlState, cc: u8, v: u8) {
+    midi::cc(m, cc, v).unwrap();
+    let x = f32::from(v) / 127.0;
+    match cc {
+        6 => c.activity = x,
+        7 => c.shape = x,
+        8 => c.filter = x,
+        9 => c.mix = x,
+        11 => c.repeats = x,
+        12 => c.space = x,
+        _ => panic!("CC {cc} not mirrored"),
+    }
+}
+
+/// Runs one block on both sides and asserts that the outputs are bit-exact. `input` is the
+/// emulator's 1.31 block (`[first word, second word]` per frame, low 8 bits zero). Returns the
+/// firmware's output words.
+#[track_caller]
+fn run_block(
+    m: &mut Machine,
+    e: &mut MicrocosmEngine,
+    c: &ControlState,
+    input: &[[i32; 2]; FRAMES],
+    at: &str,
+) -> [[i32; 2]; FRAMES] {
+    let fw = audio::process_block(m, input).unwrap();
+    let mut io: [[f32; 2]; BLOCK] =
+        std::array::from_fn(|i| [word_to_f32(input[i][1] >> 8), word_to_f32(input[i][0] >> 8)]);
+    e.process_block(&mut io, &CTX, c, Actions::empty());
+    let fw_words: Vec<[i32; 2]> = fw.iter().map(|f| [f[0] >> 8, f[1] >> 8]).collect();
+    let rust_words: Vec<[i32; 2]> = io
+        .iter()
+        .map(|f| [f32_to_word(f[1]), f32_to_word(f[0])])
+        .collect();
+    if rust_words != fw_words && std::env::var_os("ENGINE_DUMP").is_some() {
+        eprintln!(
+            "{at}: input {:?}",
+            input.iter().map(|f| f[1] >> 8).collect::<Vec<_>>()
+        );
+        eprintln!("{at}: rust {rust_words:?}\n{at}: firmware {fw_words:?}");
+        let rec = m.read_u32(ENGINE + mc_diff::decode::ENGINE_RECORD_PTR as u32);
+        let n = mc_dsp::voice::voice::RECORD_LEN as usize;
+        let fw = mc_diff::read_i32s(&m.read_bytes(rec, 8 * n));
+        let diffs: Vec<usize> = (0..n)
+            .filter(|&i| e.grain.record.read(i as i32) != (fw[i], fw[n + i]))
+            .collect();
+        eprintln!(
+            "{at}: record buffer: {} words differ, first {:?}, write_pos {}",
+            diffs.len(),
+            diffs
+                .iter()
+                .take(5)
+                .map(|&i| (i, e.grain.record.read(i as i32), (fw[i], fw[n + i])))
+                .collect::<Vec<_>>(),
+            e.grain.write_pos
+        );
+        for (k, v) in e
+            .grain
+            .voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.active != 0)
+        {
+            eprintln!("voice {k}: {v:?}");
+        }
+    }
+    for (i, (r, f)) in rust_words.iter().zip(&fw_words).enumerate() {
+        assert!(
+            r == f,
+            "{at}: frame {i}: rust [{:#08x}, {:#08x}], firmware [{:#08x}, {:#08x}]",
+            r[0] & 0xFF_FFFF,
+            r[1] & 0xFF_FFFF,
+            f[0] & 0xFF_FFFF,
+            f[1] & 0xFF_FFFF
+        );
+    }
+    let looper = mc_diff::read_i32s(&m.read_bytes(LOOPER + 0x80, 0x80));
+    assert!(
+        looper.iter().all(|&x| x == 0),
+        "{at}: the looper's output is not silent"
+    );
+    let n = BLOCKS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var("ENGINE_DEEP").is_ok_and(|v| v.parse().is_ok_and(|from: usize| n >= from)) {
+        check_modules(m, e, at);
+    }
+    std::array::from_fn(|i| fw_words[i])
+}
+
+/// Every module's state against the firmware's, naming the first that differs.
+#[track_caller]
+fn check_modules(m: &Machine, e: &MicrocosmEngine, at: &str) {
+    let obj = m.read_bytes(AUDIO_OBJ, GAINS_LEN);
+    let same = |what: &str, a: String, b: String| {
+        if a != b {
+            let p = a
+                .bytes()
+                .zip(b.bytes())
+                .position(|(x, y)| x != y)
+                .unwrap_or(0);
+            let s = p.saturating_sub(100);
+            panic!(
+                "{at}: {what} differs\n  rust:     ...{}\n  firmware: ...{}",
+                a.get(s..(p + 100).min(a.len())).unwrap_or(""),
+                b.get(s..(p + 100).min(b.len())).unwrap_or("")
+            );
+        }
+    };
+    same(
+        "gains",
+        format!("{:?}", e.gains),
+        format!("{:?}", decode_gains(&obj)),
+    );
+    for (name, off, f) in [
+        ("input filter", 0x164C, &e.input_filter),
+        ("engine filter", 0x1700, &e.engine_filter),
+        ("post filter", 0x173C, &e.post_filter),
+    ] {
+        same(
+            name,
+            format!("{f:?}"),
+            format!("{:?}", decode_band_filter(&obj[off..off + BAND_FILTER_LEN])),
+        );
+    }
+    same(
+        "envelope",
+        format!("{:?}", e.envelope),
+        format!("{:?}", decode_envelope_follower(&obj)),
+    );
+    let f = 0x1190;
+    same(
+        "filter",
+        format!("{:?}", e.filter),
+        format!(
+            "{:?}",
+            decode_resonant_filter(&obj[f..f + RESONANT_FILTER_LEN])
+        ),
+    );
+    let mut pm = decode_pitch_mod(
+        &obj[0x238..0x238 + PITCH_MOD_LEN],
+        &[0; PITCH_MOD_DELAY_LEN],
+    );
+    pm.delay = e.pitch_mod.delay.clone();
+    same("pitch mod", format!("{:?}", e.pitch_mod), format!("{pm:?}"));
+    let mut scratch = GrainEngine::new();
+    decode_grain_engine_into(
+        &mut scratch,
+        &m.read_bytes(ENGINE, ENGINE_LEN),
+        &m.read_bytes(RNG_STATE, RNG_STATE_LEN),
+        &decode_engine_globals(|a, n| m.read_bytes(a, n)),
+    );
+    let (a, b) = (
+        grain_engine_field_bits(&e.grain),
+        grain_engine_field_bits(&scratch),
+    );
+    if let Some(((name, x), (_, y))) = a.iter().zip(&b).find(|((_, x), (_, y))| x != y) {
+        panic!("{at}: engine field {name}: rust {x:#x}, firmware {y:#x}");
+    }
+    let mut c = decode_control_clock(|a, n| m.read_bytes(a, n));
+    c.clock.host_driven = true;
+    c.set_reported_step(e.clock.clock.step);
+    same("control clock", format!("{:?}", e.clock), format!("{c:?}"));
+    let mut fl = decode_program_layer(|a, n| m.read_bytes(a, n));
+    same(
+        "preset control",
+        format!("{:?}", e.layer.control),
+        format!("{:?}", fl.control),
+    );
+    let _ = fl.mosaic_mut();
+}
+
+#[test]
+fn engine_blocks_match_firmware_from_snapshot() {
+    let mut m = mosaic_a();
+    let mut e = decode_engine(|a, n| m.read_bytes(a, n));
+    let mut c = e.controls;
+    let mut g = Lcg(0xB10C_5EED);
+    let mut seed = 0x0E1D_B10C;
+    let (mut wet_blocks, mut voiced_blocks, mut grains) = (0, 0, 0);
+    let mut starts: Vec<u32> = e.grain.voices.iter().map(|v| v.trigger_time).collect();
+    for b in 0..3000 {
+        if b % 500 == 0 {
+            for cc in [6, 7, 8, 9, 11, 12] {
+                set_knob(&mut m, &mut c, cc, g.below(128) as u8);
+            }
+        }
+        // Noise in bursts of 300 blocks with gaps of 300 (the gaps re-arm the onset trigger).
+        let input = if b % 600 < 300 {
+            noise_block(&mut seed)
+        } else {
+            [[0; 2]; FRAMES]
+        };
+        run_block(&mut m, &mut e, &c, &input, &format!("block {b}"));
+        if e.grain.out_l.iter().any(|&x| x != 0) {
+            wet_blocks += 1;
+        }
+        voiced_blocks += usize::from(e.grain.active_voices() > 0);
+        for (t, v) in starts.iter_mut().zip(&e.grain.voices) {
+            grains += usize::from(*t != v.trigger_time);
+            *t = v.trigger_time;
+        }
+    }
+    eprintln!(
+        "blocks with effect output: {wet_blocks}, with voices playing: {voiced_blocks}, grains \
+         started: {grains}"
+    );
+    // MOSAIC A at the fixture's 1/4 subdivision starts a grain per step (about 2 s).
+    assert!(
+        wet_blocks > 1000 && voiced_blocks > 1000 && grains >= 5,
+        "{wet_blocks} / {voiced_blocks} / {grains}"
+    );
+}
+
+/// Seconds of test signal after the pre-roll.
+const SIGNAL_SECS: usize = 10;
+
+/// The cold-start test signal, as 1.31 frames on the second (mono) word: seeded noise bursts,
+/// a sine sweep and decaying plucks.
+fn test_signal() -> Vec<i32> {
+    let n = SIGNAL_SECS * 48_000;
+    let mut g = Lcg(0xC01D_57A7);
+    let mut x = vec![0.0f64; n];
+    // 0-3 s: noise bursts of 100-300 ms with gaps.
+    let mut t = 0;
+    while t < 3 * 48_000 {
+        let len = 4800 + g.below(9600) as usize;
+        for s in x.iter_mut().skip(t).take(len.min(3 * 48_000 - t)) {
+            *s = 0.5 * (2.0 * g.unit() - 1.0);
+        }
+        t += len + 4800 + g.below(14_400) as usize;
+    }
+    // 3-6 s: a sine sweep, 50 Hz to 8 kHz.
+    let (f0, f1, len) = (50.0f64, 8000.0f64, 3.0 * 48_000.0);
+    let mut phase = 0.0f64;
+    for (i, s) in x.iter_mut().skip(3 * 48_000).take(len as usize).enumerate() {
+        let f = f0 * (f1 / f0).powf(i as f64 / len);
+        phase += 2.0 * std::f64::consts::PI * f / 48_000.0;
+        *s = 0.4 * phase.sin();
+    }
+    // 6-10 s: decaying plucks every 250 ms.
+    for k in 0..16 {
+        let at = 6 * 48_000 + k * 12_000;
+        let f = 110.0 * 2f64.powf(f64::from(g.below(24)) / 12.0);
+        for i in 0..12_000 {
+            let tt = i as f64 / 48_000.0;
+            x[at + i] += 0.6 * (2.0 * std::f64::consts::PI * f * tt).sin() * (-tt * 12.0).exp();
+        }
+    }
+    x.iter()
+        .map(|&s| ((s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32) << 8)
+        .collect()
+}
+
+#[test]
+fn engine_cold_start_matches_mc_ref() {
+    // The firmware: `boot::boot` (power-up, first tick, silent blocks to the first pot scan),
+    // engaged with CC 102 = 127, as mc-ref and the fixtures do. Rust: the same blocks.
+    let mut m = bfin_emu::boot::boot(&elf()).unwrap();
+    let boot_blocks = (m.read_u32(0x11B0_0968) / 16) as usize;
+    let mut e = MicrocosmEngine::new();
+    // The pots read 0 in the emulator: every knob fully counter-clockwise (Time: 1/4). The
+    // Shift layer at the firmware's power-on values (effect volume 1, mod rate and depth 0,
+    // reverb mode request 2).
+    let mut c = ControlState {
+        activity: 0.0,
+        shape: 0.0,
+        filter: 0.0,
+        mix: 0.0,
+        repeats: 0.0,
+        space: 0.0,
+        loop_level: 0.0,
+        subdivision: mc_dsp::Subdivision::Quarter,
+        mod_rate: 0.0,
+        fx_volume: 1.0,
+        mod_depth: 0.0,
+        reverb_mode: mc_dsp::ReverbMode::LargeHall,
+        ..ControlState::default()
+    };
+    let silence = [[0; 2]; FRAMES];
+    let e_boot = |e: &mut MicrocosmEngine, c: &ControlState| {
+        let mut io = [[0.0f32; 2]; BLOCK];
+        e.process_block(&mut io, &CTX, c, Actions::empty());
+        assert!(
+            io.iter().flatten().all(|&x| x == 0.0),
+            "output during the boot"
+        );
+    };
+    for _ in 0..boot_blocks {
+        e_boot(&mut e, &c);
+    }
+    midi::cc(&mut m, 102, 127).unwrap();
+    // A wet mix with the effect's knobs mid-way, on both sides.
+    for (cc, v) in [(9, 80), (6, 64), (11, 70), (12, 50), (8, 100)] {
+        set_knob(&mut m, &mut c, cc, v);
+    }
+    // Silent pre-roll until the power-up preset load has completed and the gains settled.
+    let mut pre = 0;
+    while midi::preset_load_pending(&m).unwrap() || !audio::gains_settled(&m).unwrap() {
+        run_block(
+            &mut m,
+            &mut e,
+            &c,
+            &silence,
+            &format!("pre-roll block {pre}"),
+        );
+        pre += 1;
+        assert!(pre < 9000, "pre-roll did not end");
+    }
+    assert_eq!(midi::loaded_preset(&m).unwrap(), 20);
+    eprintln!("boot {boot_blocks} blocks, pre-roll {pre} blocks");
+    let x = test_signal();
+    let (mut wet_blocks, mut voiced_blocks) = (0, 0);
+    for (b, chunk) in x.chunks(FRAMES).enumerate() {
+        let input: [[i32; 2]; FRAMES] = std::array::from_fn(|i| [chunk[i], chunk[i]]);
+        run_block(&mut m, &mut e, &c, &input, &format!("signal block {b}"));
+        wet_blocks += usize::from(e.grain.out_l.iter().any(|&x| x != 0));
+        voiced_blocks += usize::from(e.grain.active_voices() > 0);
+    }
+    eprintln!("signal: {wet_blocks} blocks with effect output, {voiced_blocks} with voices");
+    assert!(wet_blocks > 10_000 && voiced_blocks > 5000, "{wet_blocks} / {voiced_blocks}");
+}

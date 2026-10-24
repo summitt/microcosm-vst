@@ -172,6 +172,14 @@ pub struct Lfo {
 }
 
 impl Lfo {
+    /// FUN_080C0E48: a period of `samples / beats` samples (the rate per 1 ms tick is its
+    /// inverse in ticks), restarting the phase. (Its +0x04 and +0x28 words are not read by
+    /// the tick: not modelled.)
+    pub fn set_period(&mut self, beats: f32, samples: u32) {
+        self.rate = 1.0 / ((u2f(samples) / beats) / 48.0);
+        self.phase = 0.0;
+    }
+
     /// FUN_080C0F58: one tick. Mode 11 draws from `rng` and moves the shared random target
     /// `target` (0x119036CC).
     pub fn tick(&mut self, target: &mut f32, rng: &mut Rng) {

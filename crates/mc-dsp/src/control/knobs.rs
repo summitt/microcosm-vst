@@ -58,7 +58,7 @@ pub struct KnobTargets {
     pub space: f32,
     /// Reverb mode 0..=3 (app+0x4B1C as a float); the mode change itself is the reverb's (Task 9).
     pub reverb_mode: u8,
-    /// Mix law input `m` (1 = wet only; [`Gains::set_mix`]).
+    /// Mix law input `m` (1 = dry only, 0 = wet only; [`Gains::set_mix`]).
     pub mix: f32,
     /// Effect volume 0..1 (app+0x4B34, copy app+0x477C; [`Gains::set_fx_volume`]).
     pub fx_volume: f32,

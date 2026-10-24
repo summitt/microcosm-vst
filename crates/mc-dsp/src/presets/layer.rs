@@ -17,6 +17,7 @@ use super::{program_for, Mosaic, PresetId, PresetProgram, ProgramCtx, DESCRIPTOR
 use crate::chain::gains::Gains;
 use crate::control::tick::{Clock, LayerClock, PresetLayer, TickModules};
 use crate::fixed::Fr32;
+use crate::rom::f2u;
 use crate::voice::GrainEngine;
 use crate::{Effect, FACTORY_COUNT, PRESET_COUNT};
 
@@ -44,6 +45,8 @@ const LFO_MODE: u32 = 2;
 const LFO_HZ: f32 = 5.0;
 /// An out-of-range preset index selects MOSAIC A (FUN_080DF6FC).
 const DEFAULT_PRESET: u8 = 20;
+/// The second LFO's beats per period in the tempo sync (app+0x668, a constant 1.0).
+const LFO2_BEATS: f32 = 1.0;
 const MOSAIC: u8 = 20;
 
 /// The program layer: the preset programs (allocated here, one per effect), the preset change
@@ -75,6 +78,10 @@ pub struct ProgramLayer {
     /// Loading a factory preset while Hold is off calls the engine's Hold setter with "off"
     /// again (FUN_080D7BE0(app, 0)) [byte app+0xBB5, a setting; 1 in the fixtures].
     pub hold_off_on_load: bool,
+    /// A preset load ran FUN_080DCE78's step 11 (the audio object's band filters obj+0x1700
+    /// and +0x173C bypassed, bandwidth 1.0), which the engine applies before its next block
+    /// (the filters are the chain's); not a firmware field.
+    pub chain_filters_reset: bool,
     programs: Vec<Option<Box<dyn PresetProgram>>>,
 }
 
@@ -106,6 +113,7 @@ impl ProgramLayer {
             reload: false,
             enabled: true,
             hold_off_on_load: true,
+            chain_filters_reset: false,
             programs,
         }
     }
@@ -176,9 +184,9 @@ impl ProgramLayer {
         m.gains.engine_out.set(UNITY, GAIN_FADE_IN);
     }
 
-    /// FUN_080DCE78 for a factory preset (the parts the engine and the control state see): a
-    /// new preset (or a forced reload) resets the control state and selects the descriptor,
-    /// whose apply then runs on the next tick.
+    /// FUN_080DCE78 (the parts the engine and the control state see): a new preset (or a
+    /// forced reload) resets the control state; a factory preset selects its descriptor, whose
+    /// apply then runs on the next tick; a user preset runs no program.
     fn select(&mut self, idx: u32, c: &mut LayerClock<'_>, e: &mut GrainEngine) {
         if idx == self.loaded && !self.reload {
             return;
@@ -198,6 +206,7 @@ impl ProgramLayer {
         lfo.rate = 1.0 / (1000.0 / LFO_HZ);
         k.detector.coefs.set_attack(DETECTOR_TIME);
         k.detector.coefs.set_release(DETECTOR_TIME);
+        self.chain_filters_reset = true;
         self.loaded = idx;
         if idx < u32::from(FACTORY_COUNT) {
             if self.hold_off_on_load && !c.hold {
@@ -206,6 +215,11 @@ impl ProgramLayer {
             self.selected = idx as u8;
             self.apply_pending = true;
             c.clock.steps = i32::from(DESCRIPTOR_STEPS[idx as usize]);
+        } else {
+            // A user preset: the firmware loads the stored preset's effect from the SD card
+            // (not modelled). The port runs no program for it, so the shared chain plays with
+            // the grain engine silent (the previous program's callback must not stay live).
+            self.callback = None;
         }
     }
 
@@ -215,7 +229,14 @@ impl ProgramLayer {
         if self.change_pending || !self.enabled || !self.apply_pending {
             return;
         }
-        let p = PresetId(self.selected);
+        self.apply_now(PresetId(self.selected), c, m);
+        self.apply_pending = false;
+    }
+
+    /// `preset`'s apply, now, outside the change sequence (the boot's normal-mode entry calls
+    /// MOSAIC A's apply directly, re/findings/engine.md §3): registers its per-tick callback,
+    /// or none if its program is not ported.
+    pub fn apply_now(&mut self, p: PresetId, c: &mut LayerClock<'_>, m: &mut TickModules<'_>) {
         let e = usize::from(p.0 / 4);
         self.callback = None;
         if let Some(prog) = self.programs.get_mut(e).and_then(|p| p.as_deref_mut()) {
@@ -232,7 +253,6 @@ impl ProgramLayer {
             prog.apply(p, &mut ctx);
             self.callback = Some(p);
         }
-        self.apply_pending = false;
     }
 
     /// The middle of FUN_080D6C96: the generators, the level tracking and onset trigger, and
@@ -288,5 +308,11 @@ impl PresetLayer for ProgramLayer {
         self.apply_pending_preset(c, m);
         self.run_callback(c, m);
         self.finish_tick();
+    }
+
+    /// Mode-tick case 3: the second LFO (app+0x640) to one step period, `f2u(scaled_period)`
+    /// samples over app+0x668 (1.0) beats.
+    fn tempo_sync(&mut self, c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {
+        self.control.lfos[1].set_period(LFO2_BEATS, f2u(c.clock.scaled_period));
     }
 }
