@@ -467,13 +467,24 @@ pub struct TickModules<'a> {
     pub knobs: &'a mut KnobTargets,
 }
 
-/// The preset layer's places in the mode tick (Task 14). Both do nothing by default.
+/// The control-tick state the preset layer reads and writes, lent for one call.
+pub struct LayerClock<'a> {
+    pub clock: &'a mut Clock,
+    /// The preset applies write the maximum voice index (0x0800D450).
+    pub governor: &'a mut Governor,
+    /// Hold is engaged (app+0x58).
+    pub hold: bool,
+    pub looper: LooperFlags,
+}
+
+/// The preset layer's places in the mode tick (Task 14, `crate::presets::ProgramLayer`). Both
+/// do nothing by default.
 pub trait PresetLayer {
     /// The pending preset load check (FUN_080DD626) in every mode-tick call's preamble.
-    fn pending_load(&mut self, _clock: &mut Clock, _m: &mut TickModules<'_>) {}
+    fn pending_load(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
     /// FUN_080D6C96 in mode-tick case 2 (once per tick): the pending apply, the onset trigger
-    /// and the preset's per-tick callback, which reads [`Clock::step`].
-    fn control_tick(&mut self, _clock: &mut Clock, _m: &mut TickModules<'_>) {}
+    /// and the preset's per-tick callback.
+    fn control_tick(&mut self, _c: &mut LayerClock<'_>, _m: &mut TickModules<'_>) {}
 }
 
 /// No preset layer.
@@ -689,19 +700,29 @@ impl ControlClock {
             }
             self.clock.wrapped = false;
         }
-        layer.pending_load(&mut self.clock, m);
+        layer.pending_load(&mut self.layer_clock(), m);
         m.reverb
             .follow_mod_depth(self.depth.applied, m.gains.reverb_mode);
         self.govern(m);
         match case {
             0 => self.clock.step_clock(),
             2 => {
-                layer.control_tick(&mut self.clock, m);
+                layer.control_tick(&mut self.layer_clock(), m);
                 self.cutoff.tick(m.knobs.filter_cutoff, m.filter);
             }
             // 1: the looper's beat sync (Plan 6); 3: the engine delay's tempo sync, off in
             // MOSAIC (re/findings/control-tick.md §2.6).
             _ => {}
+        }
+    }
+
+    /// What the preset layer sees of the tick's state.
+    fn layer_clock(&mut self) -> LayerClock<'_> {
+        LayerClock {
+            clock: &mut self.clock,
+            governor: &mut self.governor,
+            hold: self.hold,
+            looper: self.looper,
         }
     }
 

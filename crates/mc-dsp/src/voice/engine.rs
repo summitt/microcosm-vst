@@ -147,10 +147,12 @@ pub struct GrainEngine {
     pub interval_arg: i32,
     /// Hold: 0 record, 1 frozen [+0x1D8]; frozen recording continues (cross-fading) until the
     /// clock passes `hold_until` [+0x1DC]; the record level [+0x1E0]; the trigger re-latches
-    /// the hold until the clock passes `hold_settle_until` [+0x1E8].
+    /// the hold until the clock passes `hold_settle_until` [+0x1E8]; the clock Hold was last
+    /// engaged at [+0x1E4] (written by the Hold setter only).
     pub hold: u8,
     pub hold_until: u32,
     pub record_level: Fr32,
+    pub hold_time: u32,
     pub hold_settle_until: u32,
     /// The next voice index the first process assigns [+0x1EC].
     pub next_index: u8,
@@ -282,6 +284,7 @@ impl GrainEngine {
             hold: HOLD_OFF,
             hold_until: 0,
             record_level: 0,
+            hold_time: 0,
             hold_settle_until: 0,
             next_index: 0,
             pan_centred: 0,

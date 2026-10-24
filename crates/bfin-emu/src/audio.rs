@@ -184,12 +184,23 @@ pub fn finish_block_checked(
     m: &mut Machine,
     block: Block,
 ) -> Result<Option<[[i32; 2]; FRAMES]>, EmuError> {
+    finish_block_observed(m, block, &[], &mut |_, _| {})
+}
+
+/// [`finish_block_checked`], calling `at(machine, pc)` whenever the block's timer tick reaches
+/// one of `stops` (see [`boot::timer_tick_observed`]).
+pub fn finish_block_observed(
+    m: &mut Machine,
+    block: Block,
+    stops: &[u32],
+    at: &mut dyn FnMut(&mut Machine, u32),
+) -> Result<Option<[[i32; 2]; FRAMES]>, EmuError> {
     if block.at_callback {
         m.run_until(AUDIO_TASK_LOOP, BLOCK_BUDGET)?;
     }
     let idx = block.idx;
     if m.try_read_u32(SAMPLE_CLOCK)? % boot::TICK_SAMPLES == 0 {
-        boot::timer_tick(m)?;
+        boot::timer_tick_observed(m, stops, at)?;
     }
     let mut out = [[0; 2]; FRAMES];
     if m.try_read_bytes(RING_INDEX, 1)?[0] != (idx + 1) % SLOTS {

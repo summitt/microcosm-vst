@@ -49,6 +49,7 @@ out_l, out_r)` (the brief's `onset` argument is dropped, `clock` added).
 | +0x1A0 | random_len_max | f | longest random grain length |
 | +0x1A4 | interval_arg | w | last argument of FUN_080BB440 |
 | +0x1D8 / +0x1DC / +0x1E0 / +0x1E8 | hold / hold_until / record_level / hold_settle_until | b/w/w/w | Hold (§3 step 10) |
+| +0x1E4 | hold_time | w | clock Hold was last engaged at (written by the Hold setter FUN_080BB59A only; Task 14) |
 | +0x1EC | next_index | b | next voice index for the first process |
 | +0x1F0 + 0x748 i | voices[i] | | the 12 voices (`voice-trigger.md` §3, `voice-render.md` §3, and §2a below) |
 | +0x5950 | pan_centred | w | FUN_080BA484's value; 0 crosses the feedback channels (§3 step 10) |
@@ -224,6 +225,7 @@ by the per-step callbacks 0x8C048D82, 0x8C048F2E, 0x8C048FD2, 0x8C049076; its he
 | FUN_080B7C20 | `count_active()` | step |
 | FUN_080B79D2 | `set_onset_window(x, clock)` | step |
 | FUN_080BA4A8 | `record_onset(clock)` | step via FUN_080D6308 |
+| FUN_080BB59A | `set_hold(on, clock)` | the preset load (FUN_080DCE78 → FUN_080D7BE0(app, 0), when app+0xBB5 is set; Task 14, re/findings/preset-mosaic.md §6) |
 
 Task 13 added FUN_080BF0A8 `set_tempo_length(x)` (the tempo sync FUN_080E087C, which every apply calls; re/findings/control-tick.md §2.9). Also ported, for the preset change and the constructor: FUN_080B79B0 `set_fade`, FUN_080BA582
 `release_voice`, FUN_080BA5FC `release_all`, FUN_080BA556 `release_voice_now`, FUN_080BF892
@@ -338,7 +340,9 @@ FUN_080B7B54). The tempo sync FUN_080E087C writes `tempo_lengths` (Task 13).
 
 For Task 14: the engine owns the generator (`GrainEngine::rng`): a `PresetProgram::step` that
 draws must use `e.rng` (the plan's separate `rng` argument would alias it). The step reads
-`hold_clock` (0x8C0001D4) and the launchers are `e.launchers[0..5]`.
+`hold_clock` (0x8C0001D4) and the launchers are `e.launchers[0..5]`. (Task 14: the MOSAIC step's
+three launch sites pass the launcher states +0x5C40, +0x5CB0 and +0x5CB0 —
+re/findings/preset-mosaic.md §7.)
 
 ## 9. Not modelled, limits, risks
 

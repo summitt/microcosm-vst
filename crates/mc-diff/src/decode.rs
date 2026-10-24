@@ -14,6 +14,12 @@ use mc_dsp::chain::reverb::{
 use mc_dsp::control::tick::{
     Clock, ControlClock, Governor, LooperFlags, LooperSpeedGlide, ReverbSequence,
 };
+use mc_dsp::presets::control::{
+    Envelope, FloatDetector, Lfo, LooperLevel, PresetControl, StepCounter,
+};
+use mc_dsp::presets::layer::ProgramLayer;
+use mc_dsp::presets::mosaic::MosaicState;
+use mc_dsp::presets::PresetId;
 use mc_dsp::voice::delay::LINE_LEN;
 use mc_dsp::voice::engine::{LAUNCHERS, SCRATCH_LEN, TEMPO_DIVISIONS, VOICES};
 use mc_dsp::voice::voice::RECORD_LEN;
@@ -832,6 +838,7 @@ engine_layout! {
     0x1D8 b hold,
     0x1DC w hold_until,
     0x1E0 w record_level,
+    0x1E4 w hold_time,
     0x1E8 w hold_settle_until,
     0x1EC b next_index,
     0x5950 w pan_centred,
@@ -1163,4 +1170,199 @@ pub fn decode_control_clock(read: impl Fn(u32, usize) -> Vec<u8>) -> ControlCloc
     c.hold = flag(app[0x58]);
     c.set_reported_step(c.clock.step);
     c
+}
+
+/// The audio object and its onset level (`EnvelopeFollower` output, 0x08004ED8), the input of
+/// the per-tick preset callback.
+pub const AUDIO_OBJ: u32 = 0x0800_4780;
+pub const ONSET_LEVEL: u32 = AUDIO_OBJ + 0x758;
+/// FUN_080D7490's globals (step, clock of the last step, cleared word) and FUN_080C0F58's
+/// shared random target.
+pub const STEP_COUNTER: u32 = 0x0801_19A8;
+pub const LFO_TARGET: u32 = 0x1190_36CC;
+/// Looper byte +0x110 (FUN_080D634E reads it).
+pub const LOOPER_B110: u32 = 0x0800_C590;
+/// The per-tick preset callback pointer (app+0xB8C) and the four MOSAIC callbacks.
+pub const PRESET_CALLBACK: u32 = APP + 0xB8C;
+pub const MOSAIC_CALLBACKS: [u32; 4] = [0x8C04_8D82, 0x8C04_8F2E, 0x8C04_8FD2, 0x8C04_9076];
+/// The MOSAIC step code's globals: the launch/window block, the level/counter block, the
+/// per-voice cutoffs / gain targets / gains, the "near" counter.
+pub const MOSAIC_BLOCK: u32 = 0x8C04_AA3C;
+pub const MOSAIC_BLOCK_LEN: usize = 0x34;
+pub const MOSAIC_LEVELS: u32 = 0x1180_1C4C;
+pub const MOSAIC_LEVELS_LEN: usize = 0x24;
+pub const MOSAIC_VOICES: u32 = 0x8C00_022C;
+pub const MOSAIC_NEAR: u32 = 0x1190_06F4;
+
+/// An envelope generator object (FUN_080C06D0, 0x4C bytes).
+pub fn decode_envelope(b: &[u8]) -> Envelope {
+    Envelope {
+        mode: word(b, 0x00) as u32,
+        active: flag_byte(b[0x04]),
+        start: word(b, 0x08) as u32,
+        len: word(b, 0x0C) as u32,
+        elapsed: word(b, 0x10) as u32,
+        frac: float(b, 0x14),
+        segments: std::array::from_fn(|i| word(b, 0x18 + 4 * i) as u32),
+        level: float(b, 0x28),
+        value: float(b, 0x40),
+        value_fr: word(b, 0x44),
+        keep: b[0x48] != 0,
+    }
+}
+
+/// An LFO object (FUN_080C0F58, 0x2C bytes).
+pub fn decode_lfo(b: &[u8]) -> Lfo {
+    Lfo {
+        mode: word(b, 0x00) as u32,
+        rate: float(b, 0x08),
+        phase: float(b, 0x0C),
+        value: float(b, 0x10),
+        depth: float(b, 0x14),
+        out: float(b, 0x1C),
+    }
+}
+
+fn flag_byte(x: u8) -> bool {
+    match x {
+        0 => false,
+        1 => true,
+        x => panic!("flag byte {x}"),
+    }
+}
+
+/// The per-tick preset callback's control state ([`PresetControl`]) from a byte source
+/// `read(addr, len)`: the application object, FUN_080D7490's and FUN_080C0F58's globals and
+/// the looper bytes FUN_080D634E reads.
+pub fn decode_preset_control(read: impl Fn(u32, usize) -> Vec<u8>) -> PresetControl {
+    let app = read(APP, 0x4B44);
+    let sc = read(STEP_COUNTER, 12);
+    let w = |off: usize| word(&app, off);
+    let f = |off: usize| float(&app, off);
+    let det = &app[0x2BC..0x2BC + DETECTOR_LEN];
+    PresetControl {
+        level: f(0x7C),
+        smooth: [f(0x74), f(0x78)],
+        smoothing: f(0x1F4),
+        level_out: f(0x2AC),
+        level_max: f(0xE0),
+        level_min: f(0xE4),
+        level_avg: f(0xE8),
+        history: std::array::from_fn(|i| f(0xEC + 4 * i)),
+        level_mid: f(0x1E8),
+        level_norm: f(0x2B4),
+        detector: FloatDetector {
+            coefs: decode_detector(det),
+            value: float(det, 0x00),
+            flag: flag_byte(det[0x14]),
+            out: float(det, 0x2C),
+        },
+        detector_out: f(0x2B8),
+        threshold: f(0x1EC),
+        rearmed: flag_byte(app[0x1F0]),
+        threshold_factor: f(0x1F8),
+        trigger_level: f(0x1FC),
+        holdoff_ms: f(0x200),
+        onset: flag_byte(app[0xA5]),
+        trigger_value: f(0xA8),
+        trigger_time: w(0xA0) as u32,
+        onsets_blocked: flag_byte(app[0x336]),
+        onsets_enabled: flag_byte(app[0x66C]),
+        holdoff: decode_envelope(&app[0x4D8..0x524]),
+        envelopes: std::array::from_fn(|i| {
+            let o = 0x3A8 + 0x4C * i;
+            decode_envelope(&app[o..o + 0x4C])
+        }),
+        lfos: std::array::from_fn(|i| {
+            let o = 0x614 + 0x2C * i;
+            decode_lfo(&app[o..o + 0x2C])
+        }),
+        lfo_target: float(&read(LFO_TARGET, 4), 0),
+        step_counter: StepCounter {
+            next: w(0x2A0) as u32,
+            last: w(0x2A4) as u32,
+            step: word(&sc, 8),
+            time: word(&sc, 4) as u32,
+            cleared: word(&sc, 0) as u32,
+        },
+        looper_sync: flag_byte(app[0x237]),
+        internal_clock: w(0x3A4) == 1,
+        step_mult: f(0x4B40),
+        level_glide: f(0x218),
+        level_glide_target: f(0x21C),
+        looper_level: LooperLevel {
+            has_loop: read(LOOPER + 0x320, 1)[0] != 0,
+            b110: read(LOOPER_B110, 1)[0] != 0,
+            app_68c: w(0x68C),
+        },
+        reverse: flag_byte(app[0x47D0]),
+        menu_flag: w(0x4B3C),
+    }
+}
+
+/// The MOSAIC step code's globals ([`MosaicState`]).
+pub fn decode_mosaic(read: impl Fn(u32, usize) -> Vec<u8>) -> MosaicState {
+    let a = read(MOSAIC_BLOCK, MOSAIC_BLOCK_LEN);
+    let l = read(MOSAIC_LEVELS, MOSAIC_LEVELS_LEN);
+    let v = read(MOSAIC_VOICES, 0x120);
+    MosaicState {
+        sites: word(&a, 0x00),
+        repeats_n: word(&a, 0x04) as u32,
+        recency: float(&a, 0x0C),
+        window_ms: float(&a, 0x10),
+        window: float(&a, 0x14),
+        site_time: [word(&a, 0x24) as u32, word(&a, 0x28) as u32],
+        free: word(&a, 0x30),
+        level: float(&l, 0x00),
+        level_applied: float(&l, 0x04),
+        attack: float(&l, 0x08),
+        step: word(&l, 0x0C),
+        step_applied: word(&l, 0x10),
+        delay_ticks: word(&l, 0x18),
+        target_ticks: word(&l, 0x1C),
+        meter: float(&l, 0x20),
+        cutoff: std::array::from_fn(|i| float(&v, 4 * i)),
+        gain_target: std::array::from_fn(|i| float(&v, 0xC0 + 4 * i)),
+        gain: std::array::from_fn(|i| float(&v, 0xF0 + 4 * i)),
+        near_count: word(&read(MOSAIC_NEAR, 4), 0) as u32,
+    }
+}
+
+/// The preset whose per-tick callback is at `ptr` (one of [`MOSAIC_CALLBACKS`]); `None` for
+/// none. Panics on another preset's callback (not ported).
+pub fn decode_callback(ptr: u32) -> Option<PresetId> {
+    if ptr == 0 {
+        return None;
+    }
+    let v = MOSAIC_CALLBACKS
+        .iter()
+        .position(|&c| c == ptr)
+        .unwrap_or_else(|| panic!("preset callback {ptr:#x} not ported"));
+    Some(PresetId(20 + v as u8))
+}
+
+/// The program layer ([`ProgramLayer`]) from a byte source: the preset change state, the
+/// registered callback, the control state, the MOSAIC state and the onset level.
+pub fn decode_program_layer(read: impl Fn(u32, usize) -> Vec<u8>) -> ProgramLayer {
+    let app = read(APP, 0xB90);
+    let mut l = ProgramLayer::new();
+    l.control = decode_preset_control(&read);
+    l.onset_level = word(&read(ONSET_LEVEL, 4), 0);
+    l.loaded = word(&app, 0x240) as u32;
+    l.selected = app[0x310];
+    l.apply_pending = flag_byte(app[0x311]);
+    l.callback = decode_callback(word(&app, 0xB8C) as u32);
+    l.change_pending = flag_byte(app[0x335]);
+    l.pending = word(&app, 0x324) as u32;
+    l.requested = word(&app, 0x32C) as u32;
+    l.request_time = word(&app, 0x330) as u32;
+    l.reload = flag_byte(app[0x334]);
+    l.enabled = flag_byte(app[0x322]);
+    l.hold_off_on_load = flag_byte(read(APP + 0xBB5, 1)[0]);
+    let m = l.mosaic_mut();
+    m.state = decode_mosaic(&read);
+    if let Some(p) = l.callback {
+        l.mosaic_mut().variant = p.variant();
+    }
+    l
 }

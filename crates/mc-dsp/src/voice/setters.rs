@@ -5,7 +5,7 @@
 //! in the firmware ignore larger ones; the others index unchecked in the firmware (the callers
 //! pass voice numbers) and panic here on a bad index.
 
-use crate::fixed::mul_fr_t;
+use crate::fixed::{mul_fr_t, Fr32};
 use crate::rom::{f2i, f2u, f_to_accum, f_to_fr32, i2f, u2f};
 
 use super::engine::{GrainEngine, Launcher, NO_VOICE, SCRATCH_LEN, VOICES};
@@ -32,6 +32,10 @@ const RESET_RELEASE_STEP: i32 = 0x51_EB85;
 const TEMPO_LENGTH_LIMIT: f32 = 393_216.0;
 /// The launcher's voice cap: no launch while 9 or more voices play (FUN_080BE45E).
 const LAUNCH_VOICE_CAP: i32 = 9;
+/// The Hold setter's deadlines: the hold re-latches for 12 000 samples, recording continues for
+/// 0x60000 samples.
+const HOLD_SETTLE: i32 = 12_000;
+const HOLD_RECORD: i32 = 0x6_0000;
 
 impl Voice {
     /// FUN_080B81E2: trigger mode `m` (+0x204) and the state it starts the voice in.
@@ -592,6 +596,23 @@ impl GrainEngine {
             self.set_voice_gain(i, g);
         }
         self.voice_spread_count = n;
+    }
+
+    /// FUN_080BB59A: Hold on (frozen) or off. Records the clock when engaged, re-latches the
+    /// hold for 12 000 samples and keeps recording (cross-fading) for 0x60000 samples (both
+    /// deadlines wrapped into the clock's range), sets the record level (full when on, 0 when
+    /// off) and every voice's hold request (FUN_080B8358).
+    pub fn set_hold(&mut self, on: bool, clock: u32) {
+        self.hold = u8::from(on);
+        if on {
+            self.hold_time = clock;
+        }
+        self.hold_settle_until = wrap_clock((clock as i32).wrapping_add(HOLD_SETTLE)) as u32;
+        self.hold_until = wrap_clock((clock as i32).wrapping_add(HOLD_RECORD)) as u32;
+        self.record_level = if on { Fr32::MAX } else { 0 };
+        for v in &mut self.voices {
+            v.hold_req = u8::from(on);
+        }
     }
 
     /// FUN_080BB0CE: the first voice in `first..end` that is idle (not active, state 4), if

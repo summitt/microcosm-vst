@@ -153,7 +153,7 @@ app+0x2B8; the callback reads the step index app+0x314 itself. MOSAIC A's callba
 `FUN_8C0498B0(variant 0, trigger)`. FUN_080D6C96 (pending apply via FUN_080E0734, the input-level
 tracking, the onset detector 0x0800D078, the trigger hold-off generator app+0x4D8 and the
 generator objects app+0x3A8/+0x3F4/+0x440/+0x48C/+0x614/+0x640, record_onset, the callback) is
-**not ported in this task** (§6): the port gives it its place in the order (`PresetLayer::control_tick`).
+ported by Task 14 (re/findings/preset-mosaic.md §3) at its place in the order (`PresetLayer::control_tick`).
 
 ### 2.6 The mode tick (FUN_080DED5C), per call
 
@@ -372,16 +372,10 @@ firmware's tempo representation (`period`, `pulse_samples`, `pulse`, `origin`) :
 
 ## 6. Not ported here (hand-offs)
 
-- **FUN_080D6C96** (mode-tick case 2): pending apply (FUN_080E0734 → descriptor +8), input-level
-  tracking (app+0x74/+0x78/+0x2AC/+0xE0..+0x118, from the audio-side level DAT_08004ED8), the float
-  onset detector 0x0800D078 (FUN_080C0C68, output app+0x2B8), the trigger hold-off generator
-  app+0x4D8 (FUN_080C06D0/FUN_080C0428/FUN_080C0632), five more generator objects (FUN_080C06D0 at
-  app+0x3A8/+0x3F4/+0x440/+0x48C, FUN_080C0F58 at +0x614/+0x640), `record_onset`, and the
-  **per-tick call of the preset's callback with the trigger flag**. The MOSAIC step code reads the
-  trigger (FUN_8C0498B0's second argument), so MOSAIC parity in Tasks 14/15 needs it. The port
-  calls `PresetLayer::control_tick` at its place; Task 14 (or a dedicated task) implements it.
-- Pending preset load FUN_080DD626 in the preamble: `PresetLayer::pending_load` at its place
-  (Tasks 14/15 own the preset change).
+- **FUN_080D6C96** (mode-tick case 2) and the pending preset load FUN_080DD626 in the
+  preamble: ported in Task 14 (`presets::ProgramLayer`, re/findings/preset-mosaic.md §2–§3).
+  `PresetLayer`'s methods take a `LayerClock` (clock, governor, Hold, looper flags), since the
+  preset applies write the maximum voice index and the step code reads Hold and the looper.
 - Mode-tick case 3's engine-delay sync (only when engine+0x5E74 is set: 0 in MOSAIC) and its
   generator app+0x640; case 1 (looper sync); the looper's speed/cutoff update; the start-up path.
 - FUN_080E087C's enable requests (Task 15, with FUN_11A01714 in the main process).
@@ -464,4 +458,5 @@ phase did not change.
 - `request_reverb_mode` when `KnobTargets::reverb_mode` changes; `set_reverb_state` from the
   bypass (3, or 5 with trails) and engage (6) handlers.
 - `sync_engine` from each preset apply (FUN_080E087C).
-- The per-tick preset callback with its onset trigger (FUN_080D6C96, §6) is not ported yet.
+- The per-tick preset callback with its onset trigger (FUN_080D6C96) and the preset change are
+  `presets::ProgramLayer` (Task 14; its hand-off list is re/findings/preset-mosaic.md §9).

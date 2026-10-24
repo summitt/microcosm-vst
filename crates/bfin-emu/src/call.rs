@@ -131,6 +131,54 @@ impl Machine {
         result.map(|()| self.reg(Reg::R(0)))
     }
 
+    /// [`Machine::call`], calling `at(machine, pc)` each time execution reaches one of `stops`
+    /// (before the instruction there runs), then continuing. `stops` must be plain code
+    /// addresses, not hooked ones.
+    pub fn call_observed(
+        &mut self,
+        func: u32,
+        args: &[u32],
+        budget: u64,
+        stops: &[u32],
+        at: &mut dyn FnMut(&mut Machine, u32),
+    ) -> Result<u32, EmuError> {
+        if self.reg(Reg::SP) == 0 {
+            self.set_reg(Reg::SP, STACK_TOP);
+        }
+        let saved_sp = self.reg(Reg::SP);
+        let extra = args.get(3..).unwrap_or(&[]);
+        let sp = (saved_sp - ARG_SAVE_AREA - 4 * extra.len() as u32) & !3;
+        for (i, v) in extra.iter().enumerate() {
+            self.write_u32(sp + ARG_SAVE_AREA + 4 * i as u32, *v);
+        }
+        for (i, v) in args.iter().take(3).enumerate() {
+            self.set_reg(Reg::R(i as u8), *v);
+        }
+        self.set_reg(Reg::SP, sp);
+        self.set_reg(Reg::RETS, RETURN_SENTINEL);
+        self.set_pc(func);
+        let start = self.insn_count();
+        let mut all = stops.to_vec();
+        all.push(RETURN_SENTINEL);
+        let result = loop {
+            let left = budget.saturating_sub(self.insn_count() - start);
+            match self.run_until_any(&all, left) {
+                Ok(RETURN_SENTINEL) => break Ok(()),
+                Ok(pc) => {
+                    at(self, pc);
+                    if self.pc() == pc {
+                        if let Err(e) = self.step_raw() {
+                            break Err(e);
+                        }
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        self.set_reg(Reg::SP, saved_sp);
+        result.map(|()| self.reg(Reg::R(0)))
+    }
+
     /// Runs from the current PC until it equals `stop`, with the same hook/ROM trapping as
     /// [`Machine::call`]. At most `budget` instructions are executed.
     pub fn run_until(&mut self, stop: u32, budget: u64) -> Result<(), EmuError> {

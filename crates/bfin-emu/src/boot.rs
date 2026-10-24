@@ -463,6 +463,19 @@ pub fn timer_tick(m: &mut Machine) -> Result<(), EmuError> {
     Ok(())
 }
 
+/// [`timer_tick`], calling `at(machine, pc)` whenever the tick reaches one of `stops` (before
+/// the instruction there runs; see [`Machine::call_observed`]).
+pub fn timer_tick_observed(
+    m: &mut Machine,
+    stops: &[u32],
+    at: &mut dyn FnMut(&mut Machine, u32),
+) -> Result<(), EmuError> {
+    let handle = m.try_read_u32(TIMER_HANDLE)?;
+    enter_task_stack(m, TIMER_STACK_TASK)?;
+    m.call_observed(TIMER_CALLBACK, &[handle], TIMER_BUDGET, stops, at)?;
+    Ok(())
+}
+
 /// Points SP below the initial frame of the task whose function is `entry` (FP = 0).
 fn enter_task_stack(m: &mut Machine, entry: u32) -> Result<(), EmuError> {
     let stack_top = tasks(m)?
