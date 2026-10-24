@@ -277,6 +277,16 @@ before; the dry path is unchanged.
   sweep, decaying plucks): every output word **bit-exact** (no RMS fallback needed). About
   2.5 minutes in release (the emulator).
 
+- `engine_program_changes_match_firmware`: from the `mosaic-a` snapshot, Time to 8X (CC 10),
+  then Program Changes 21 → 22 → 23 → 20, each held 1600 blocks with knob changes and noise
+  bursts; MIDI PC on the firmware, `ControlState::preset` in Rust (`apply_controls` →
+  `select_preset` → the change, the load with `chain_filters_reset`, the apply). Output words
+  and the grain engine's random generator equal every block; with `ENGINE_DEEP=0` every
+  compared module too. About 850 blocks with voices under each of B, C, D and A. Two test-side
+  rules found here: a knob CC repeating the knob's value is not mirrored (the firmware's
+  handler re-runs the setter, restarting the Mix and Space glides; a `ControlState` or a pot
+  sees no change), and the Time change gets its own block (§1 step 2).
+
 The boot was matched step by step against the firmware from `boot::run_init` (every decoded
 module after the first tick and after blocks 1, 20-22, 30-31, 92-95, 200, 1000, 3000 and
 5000). Two steps were found only by the cold-start comparison: FUN_080DCE78's step 11 (the
