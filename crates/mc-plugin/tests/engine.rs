@@ -38,8 +38,8 @@ impl InitContext<Microcosm> for InitRecorder {
     fn set_current_voice_capacity(&self, _capacity: u32) {}
 }
 
-fn initialized(rate: f32, max_block: u32) -> (Microcosm, Option<u32>) {
-    let mut plugin = Microcosm::default();
+/// Runs `initialize` (as on activation or a state load) and returns the latency it reported.
+fn initialize(plugin: &mut Microcosm, rate: f32, max_block: u32) -> Option<u32> {
     let config = BufferConfig {
         sample_rate: rate,
         min_buffer_size: None,
@@ -48,7 +48,26 @@ fn initialized(rate: f32, max_block: u32) -> (Microcosm, Option<u32>) {
     };
     let mut ctx = InitRecorder::default();
     assert!(plugin.initialize(&Microcosm::AUDIO_IO_LAYOUTS[0], &config, &mut ctx));
-    (plugin, ctx.latency.get())
+    ctx.latency.get()
+}
+
+fn initialized(rate: f32, max_block: u32) -> (Microcosm, Option<u32>) {
+    let mut plugin = Microcosm::default();
+    let latency = initialize(&mut plugin, rate, max_block);
+    (plugin, latency)
+}
+
+/// Plays `blocks` buffers of 512 frames of a signal through the plugin's engine (nih-plug's
+/// `Transport` cannot be built outside nih-plug, so `Microcosm::process` cannot be driven here;
+/// this is the call it makes).
+fn play(plugin: &mut Microcosm, blocks: usize) {
+    let e = plugin.engine_mut().expect("initialised");
+    let x: Vec<f32> = (0..512 * blocks).map(|i| ((i * 7919) % 200) as f32 / 400.0 - 0.25).collect();
+    run(e, &ControlState::default(), &x, 512);
+}
+
+fn sample_count(plugin: &Microcosm) -> u32 {
+    plugin.engine().unwrap().adapter().engine().sample_count
 }
 
 /// Runs `input` (mono, both channels) through `e` in buffers of `n` frames.
@@ -166,4 +185,82 @@ fn reset_before_any_audio_keeps_the_spare() {
 fn plugin_reset_does_not_allocate() {
     let (mut plugin, _) = initialized(44_100.0, 1024);
     assert_no_alloc(|| plugin.reset());
+    // After audio: the swap path, the preset session's and the trigger edges' resets.
+    play(&mut plugin, 20);
+    assert_no_alloc(|| plugin.reset());
+    assert!(!plugin.engine().unwrap().has_booted_spare(), "the spare was swapped in");
+    play(&mut plugin, 20);
+    assert_no_alloc(|| plugin.reset());
 }
+
+#[test]
+fn reinitialize_with_same_config_keeps_the_engine() {
+    // nih-plug re-runs `initialize` (then `reset`) on every state load while active, possibly
+    // on the audio thread: it must not re-boot, and the playing engine keeps its state.
+    let (mut plugin, _) = initialized(48_000.0, 512);
+    let id = plugin.engine().unwrap().id();
+    play(&mut plugin, 20);
+    let played = sample_count(&plugin);
+    let latency = initialize(&mut plugin, 48_000.0, 512);
+    assert_eq!(latency, Some(33), "the latency is reported again");
+    let e = plugin.engine().unwrap();
+    assert_eq!(e.id(), id, "same engine, no re-boot");
+    assert!(e.has_booted_spare(), "the spare is left alone");
+    assert_eq!(sample_count(&plugin), played);
+    // The state load's reset keeps the playing engine too.
+    assert_no_alloc(|| plugin.reset());
+    assert_eq!(sample_count(&plugin), played);
+    assert!(plugin.engine().unwrap().has_booted_spare());
+}
+
+#[test]
+fn reinitialize_at_a_new_rate_rebuilds() {
+    let (mut plugin, latency) = initialized(48_000.0, 512);
+    assert_eq!(latency, Some(33));
+    let id = plugin.engine().unwrap().id();
+    let latency = initialize(&mut plugin, 44_100.0, 512);
+    let e = plugin.engine().unwrap();
+    assert_ne!(e.id(), id, "rebuilt for the new rate");
+    let expected = PluginEngine::new(44_100.0, 512).adapter().latency_host_samples();
+    assert_ne!(expected, 33);
+    assert_eq!(latency, Some(expected), "the new latency is reported");
+    assert_eq!(e.adapter().latency_host_samples(), expected);
+    // A new buffer size rebuilds too.
+    let id = e.id();
+    initialize(&mut plugin, 44_100.0, 1024);
+    assert_ne!(plugin.engine().unwrap().id(), id);
+}
+
+#[test]
+fn deactivate_reboots_the_spare() {
+    let booted = mc_plugin::engine::booted_engine().sample_count;
+    let (mut plugin, _) = initialized(48_000.0, 512);
+    play(&mut plugin, 20);
+    plugin.reset();
+    assert!(!plugin.engine().unwrap().has_booted_spare());
+    // Deactivation is not real time: the spare is booted again there.
+    plugin.deactivate();
+    assert!(plugin.engine().unwrap().has_booted_spare());
+    let id = plugin.engine().unwrap().id();
+    play(&mut plugin, 20);
+    // Re-activation with the same config keeps the pair; its reset starts the fresh engine.
+    initialize(&mut plugin, 48_000.0, 512);
+    assert_eq!(plugin.engine().unwrap().id(), id);
+    assert_no_alloc(|| plugin.reset());
+    assert_eq!(sample_count(&plugin), booted, "a freshly booted engine after re-activation");
+}
+
+#[test]
+fn spare_can_be_rebooted_after_a_swap() {
+    let mut e = PluginEngine::new(48_000.0, 512);
+    run(&mut e, &ControlState::default(), &[0.1; 2048], 512);
+    e.reset();
+    assert!(!e.has_booted_spare());
+    e.reboot_spare();
+    assert!(e.has_booted_spare());
+    // Booting the spare does not touch the playing engine.
+    let before = e.adapter().engine().sample_count;
+    e.reboot_spare();
+    assert_eq!(e.adapter().engine().sample_count, before);
+}
+

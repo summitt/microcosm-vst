@@ -2,6 +2,7 @@
 
 use super::layout::KnobId;
 use crate::shared::StatusSnapshot;
+use crate::user_presets::SessionState;
 use mc_dsp::{is_ported, LooperState, PresetId, Subdivision};
 
 /// Primary label and the grey secondary (Shift-layer) label, as printed on the pedal.
@@ -62,6 +63,44 @@ pub fn engine_preset(selected: PresetId, saved: Option<PresetId>, running: Prese
         selected
     } else {
         saved.unwrap_or(running)
+    }
+}
+
+/// The effect a USER slot runs, for the strip, without polling the user-preset store every
+/// frame: once the audio side has applied the slot, the session's effect is it (lock-free);
+/// before that the store is read once per selection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotEffect {
+    /// The slot read last and its saved effect (`None`: empty).
+    cached: Option<(PresetId, Option<PresetId>)>,
+}
+
+impl SlotEffect {
+    /// `read_saved` reads the slot's saved effect: `None` when the store is busy (not
+    /// cached; tried again next call), `Some(None)` for an empty slot.
+    pub fn effect(
+        &mut self,
+        preset: PresetId,
+        session: SessionState,
+        read_saved: impl FnOnce() -> Option<Option<PresetId>>,
+    ) -> PresetId {
+        let running = session.active_effect;
+        if !preset.is_user() || session.applied == Some(preset) {
+            // A later selection of an unapplied slot reads the store afresh.
+            self.cached = None;
+            return engine_preset(preset, Some(running), running);
+        }
+        let saved = match self.cached {
+            Some((p, saved)) if p == preset => saved,
+            _ => match read_saved() {
+                Some(saved) => {
+                    self.cached = Some((preset, saved));
+                    saved
+                }
+                None => return running,
+            },
+        };
+        engine_preset(preset, saved, running)
     }
 }
 

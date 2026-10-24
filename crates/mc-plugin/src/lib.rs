@@ -38,6 +38,10 @@ pub struct Microcosm {
     mono_input: bool,
     max_block: usize,
     host_rate: f64,
+    /// Between `initialize` and `deactivate`: a further `initialize` is a state load.
+    active: bool,
+    /// The next `reset` follows a state load's `initialize` and keeps the engine playing.
+    keep_engine_on_reset: bool,
 }
 
 impl Default for Microcosm {
@@ -54,6 +58,8 @@ impl Default for Microcosm {
             mono_input: false,
             max_block: 0,
             host_rate: 48_000.0,
+            active: false,
+            keep_engine_on_reset: false,
         }
     }
 }
@@ -62,6 +68,13 @@ impl Microcosm {
     /// The engine, once `initialize` has built it.
     pub fn engine(&self) -> Option<&PluginEngine> {
         self.engine.as_ref()
+    }
+
+    /// For tests: the engine `process` drives (nih-plug's `Transport` cannot be built outside
+    /// nih-plug, so `process` itself cannot be called there).
+    #[doc(hidden)]
+    pub fn engine_mut(&mut self) -> Option<&mut PluginEngine> {
+        self.engine.as_mut()
     }
 
     /// Steps 2-5 of `process`: commands, trigger edges, preset ops/loads, control resolution.
@@ -137,11 +150,23 @@ impl Plugin for Microcosm {
         self.mono_input = audio_io_layout.main_input_channels.map(NonZeroU32::get) == Some(1);
         self.max_block = (buffer_config.max_buffer_size as usize).max(1);
         self.host_rate = buffer_config.sample_rate as f64;
-        // Boots the engine (and its spare) here, off the audio thread: MOSAIC A is loaded
-        // before the first block (R28).
-        let engine = PluginEngine::new(buffer_config.sample_rate, self.max_block);
-        context.set_latency_samples(engine.adapter().latency_host_samples());
-        self.engine = Some(engine);
+        // Boots the engine (and its spare): MOSAIC A is loaded before the first block (R28).
+        // nih-plug also calls this on every state load while active, holding the plugin lock
+        // (sometimes on the audio thread): with the same rate and buffer size the engine is
+        // kept, nothing boots, and the restored preset loads as a normal preset change.
+        let fits = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.fits(buffer_config.sample_rate, self.max_block));
+        if !fits {
+            self.engine = Some(PluginEngine::new(buffer_config.sample_rate, self.max_block));
+        }
+        // A state load's reset (it follows this) keeps the engine playing.
+        self.keep_engine_on_reset = fits && self.active;
+        self.active = true;
+        if let Some(e) = &self.engine {
+            context.set_latency_samples(e.adapter().latency_host_samples());
+        }
         // nih-plug also runs this after every state recall and re-activation: a trigger saved
         // high must not fire, and the loaded user preset continues with its knob overrides
         // (it reloads only if the preset param differs from the one the session applied).
@@ -161,13 +186,26 @@ impl Plugin for Microcosm {
     }
 
     fn reset(&mut self) {
-        // May run on the audio thread: `PluginEngine::reset` does not allocate.
-        if let Some(e) = self.engine.as_mut() {
-            e.reset();
+        // May run on the audio thread: `PluginEngine::reset` does not allocate. After a state
+        // load the engine plays on (its streams too: no gap).
+        if !std::mem::take(&mut self.keep_engine_on_reset) {
+            if let Some(e) = self.engine.as_mut() {
+                e.reset();
+            }
         }
         // Hosts reset on every processing restart: keep the loaded preset and knob overrides.
         self.edges.seed_from(&self.params);
         self.presets.reset();
+    }
+
+    fn deactivate(&mut self) {
+        // Not real time (VST3 setActive(false), CLAP deactivate: main thread): boot the spare a
+        // reset used, so the next activation starts on a fresh engine.
+        self.active = false;
+        self.keep_engine_on_reset = false;
+        if let Some(e) = self.engine.as_mut() {
+            e.reboot_spare();
+        }
     }
 
     fn process(

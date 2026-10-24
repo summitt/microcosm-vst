@@ -1,5 +1,8 @@
 use mc_dsp::{LooperState, PresetId, Subdivision};
-use mc_plugin::editor::format::{bar_states, dsp_note, engine_preset, strip_text, BarLook};
+use mc_plugin::editor::format::{
+    bar_states, dsp_note, engine_preset, strip_text, BarLook, SlotEffect,
+};
+use mc_plugin::user_presets::SessionState;
 use mc_plugin::shared::StatusSnapshot;
 
 fn snap(playing: bool, looper: LooperState, pos: f32, len: f32) -> StatusSnapshot {
@@ -67,6 +70,49 @@ fn engine_preset_of_user_slots() {
     assert_eq!(engine_preset(PresetId(21), None, PresetId(0)), PresetId(21));
     assert_eq!(engine_preset(PresetId(50), Some(PresetId(3)), PresetId(20)), PresetId(3));
     assert_eq!(engine_preset(PresetId(50), None, PresetId(23)), PresetId(23));
+}
+
+#[test]
+fn slot_effect_reads_the_store_once_per_selection() {
+    let session = |applied: Option<u8>, active: u8| SessionState {
+        applied: applied.map(PresetId),
+        active_effect: PresetId(active),
+        free: 0,
+    };
+    let mut cache = SlotEffect::default();
+    let mut reads = 0;
+    // A factory preset needs no store.
+    let e = cache.effect(PresetId(21), session(Some(21), 21), || {
+        reads += 1;
+        Some(None)
+    });
+    assert_eq!((e, reads), (PresetId(21), 0));
+    // A USER slot the audio side has applied runs the session's effect: no store read.
+    let e = cache.effect(PresetId(48), session(Some(48), 2), || {
+        reads += 1;
+        Some(None)
+    });
+    assert_eq!((e, reads), (PresetId(2), 0));
+    // Not applied yet: the store is read once, then cached while the selection stays.
+    for _ in 0..3 {
+        let e = cache.effect(PresetId(49), session(Some(48), 2), || {
+            reads += 1;
+            Some(Some(PresetId(22)))
+        });
+        assert_eq!(e, PresetId(22));
+    }
+    assert_eq!(reads, 1);
+    // A new selection reads again; a busy store falls back to the running effect, uncached.
+    let e = cache.effect(PresetId(50), session(Some(48), 2), || {
+        reads += 1;
+        None
+    });
+    assert_eq!((e, reads), (PresetId(2), 2));
+    let e = cache.effect(PresetId(50), session(Some(48), 2), || {
+        reads += 1;
+        Some(None)
+    });
+    assert_eq!((e, reads), (PresetId(2), 3), "empty slot: the running effect");
 }
 
 #[test]

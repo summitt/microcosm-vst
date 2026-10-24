@@ -9,11 +9,17 @@
 //!   DAW's input. The engine itself stays on the firmware's polarity (its parity tests).
 //! - **Reset (R28).** [`MicrocosmEngine`]'s own reset allocates, and hosts may reset on the
 //!   audio thread. [`PluginEngine::reset`] swaps in a spare engine booted beside the first one;
-//!   with the spare used up, the engine keeps its state.
+//!   with the spare used up, the engine keeps its state. The plugin boots the spare again in
+//!   `deactivate` (not real time).
+//! - **State loads.** nih-plug re-runs `initialize` on every state load while active (holding
+//!   the plugin lock, sometimes on the audio thread): with the same rate and buffer size the
+//!   plugin keeps its `PluginEngine` ([`PluginEngine::fits`]) and boots nothing.
 
 use crate::adapter::{AdapterSettings, HostAdapter};
 use crate::transport::HostTransport;
+use nih_plug::nih_log;
 use mc_dsp::presets::layer::NO_CHANGE;
+use std::sync::atomic::{AtomicU64, Ordering};
 use mc_dsp::{
     Actions, BlockContext, ControlState, Engine, MicrocosmEngine, PresetId, BLOCK, SAMPLE_RATE,
 };
@@ -56,12 +62,15 @@ pub fn booted_engine() -> MicrocosmEngine {
     let controls = ControlState::default();
     for _ in 0..BOOT_LIMIT_BLOCKS {
         if is_booted(&e) {
-            break;
+            return e;
         }
         let mut io = [[0.0; 2]; BLOCK];
         e.process_block(&mut io, &ctx, &controls, Actions::empty());
     }
-    debug_assert!(is_booted(&e), "the engine boot did not complete");
+    // Never panic here (it runs inside host calls): the engine plays on, its boot continuing.
+    if !is_booted(&e) {
+        nih_log!("Microcosm: the engine boot did not complete in {BOOT_LIMIT_BLOCKS} blocks");
+    }
     e
 }
 
@@ -73,7 +82,13 @@ pub struct PluginEngine {
     spare_booted: bool,
     /// The adapter's engine has processed audio since it booted.
     played: bool,
+    id: u64,
+    host_rate: f32,
+    max_block: usize,
 }
+
+/// Source of [`PluginEngine::id`]s.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 impl PluginEngine {
     /// Boots two engines (allocates; not for the audio thread).
@@ -84,6 +99,28 @@ impl PluginEngine {
             spare: booted_engine(),
             spare_booted: true,
             played: false,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            host_rate,
+            max_block,
+        }
+    }
+
+    /// Unique per `PluginEngine` built (tells a kept engine from a rebuilt one).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Built for this host rate and maximum buffer size (it can be kept on a re-initialise).
+    pub fn fits(&self, host_rate: f32, max_block: usize) -> bool {
+        self.host_rate == host_rate && self.max_block == max_block
+    }
+
+    /// Boots the spare again if a reset used it (allocates, drops the retired engine; not for
+    /// the audio thread). The playing engine is not touched.
+    pub fn reboot_spare(&mut self) {
+        if !self.spare_booted {
+            self.spare = booted_engine();
+            self.spare_booted = true;
         }
     }
 
@@ -113,7 +150,7 @@ impl PluginEngine {
 
     /// Real-time safe (no allocation, nothing dropped): clears the adapter's streams and, if
     /// the engine has played, swaps in the booted spare. With the spare used up the engine
-    /// keeps its state (a fresh pair is booted at the next `initialize`).
+    /// keeps its state until [`PluginEngine::reboot_spare`].
     pub fn reset(&mut self) {
         if self.played && self.spare_booted {
             self.adapter.swap_engine(&mut self.spare);

@@ -1,7 +1,7 @@
 //! Interactive pedal face besides the knobs: preset selector, bank LEDs, indicator bars,
 //! phrase-looper panel, SELECT/SHIFT, footswitches and the status strip.
 
-use super::format::{bar_states, engine_preset, strip_text, BarLook};
+use super::format::{bar_states, strip_text, BarLook, SlotEffect};
 use super::knob::Knobs;
 use super::layout::{self, Control, FootId, LooperOpt};
 use super::theme;
@@ -35,6 +35,8 @@ pub struct Panel {
     sel_last_travel: f32,
     foot_down: [bool; 3],
     shift_down: bool,
+    /// The strip's USER-slot effect, read from the store once per selection.
+    slot_effect: SlotEffect,
 }
 
 impl Default for Panel {
@@ -51,6 +53,7 @@ impl Default for Panel {
             sel_last_travel: 0.0,
             foot_down: [false; 3],
             shift_down: false,
+            slot_effect: SlotEffect::default(),
         }
     }
 }
@@ -118,12 +121,27 @@ impl Panel {
 
         let text = strip_text(
             preset,
-            strip_effect(params, preset),
+            self.strip_effect(params, preset),
             &status,
             ctrl.subdivision,
             params.reverse.value(),
         );
         paint_strip(ui.painter(), &text);
+    }
+
+    /// The factory preset the engine runs for `preset` (the DSP note): a USER slot's saved
+    /// effect, read without blocking the audio thread's lock, once per selection.
+    fn strip_effect(&mut self, params: &MicrocosmParams, preset: PresetId) -> PresetId {
+        use std::sync::TryLockError;
+        let session = params.preset_session.load();
+        self.slot_effect.effect(preset, session, || {
+            let saved = |s: &crate::user_presets::UserPresets| s.get(preset).map(|p| p.effect_preset);
+            match params.user_presets.try_lock() {
+                Ok(store) => Some(saved(&store)),
+                Err(TryLockError::Poisoned(p)) => Some(saved(&p.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        })
     }
 
     /// Forget an in-progress selector press/drag cut short by the window closing (its host
@@ -507,22 +525,6 @@ fn paint_foot(p: &Painter, r: Rect, down: bool, active: bool) {
     let (inner, shade) = if down { (rad - 6.0, 0xc4) } else { (rad - 5.0, 0xf5) };
     p.circle_filled(c, inner, Color32::from_rgb(0x8d, 0x93, 0x9c));
     p.circle_filled(c + egui::vec2(-2.0, -2.0), inner * 0.82, Color32::from_rgb(shade, shade, shade));
-}
-
-/// The factory preset the engine runs for `preset`: a USER slot's saved effect, read without
-/// blocking the audio thread's lock (busy: the effect the session last ran).
-fn strip_effect(params: &MicrocosmParams, preset: PresetId) -> PresetId {
-    use std::sync::TryLockError;
-    if !preset.is_user() {
-        return preset;
-    }
-    let running = params.preset_session.load().active_effect;
-    let saved = match params.user_presets.try_lock() {
-        Ok(store) => store.get(preset).map(|p| p.effect_preset),
-        Err(TryLockError::Poisoned(p)) => p.into_inner().get(preset).map(|p| p.effect_preset),
-        Err(TryLockError::WouldBlock) => return running,
-    };
-    engine_preset(preset, saved, running)
 }
 
 fn paint_strip(p: &Painter, t: &super::format::StripText) {
