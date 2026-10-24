@@ -45,12 +45,16 @@ pub fn elf() -> PathBuf {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Knobs(pub Vec<(u8, u8)>);
 
-/// The cache directory of fixture `name`: `target/mc-diff/fixtures/<name>-<elf sha256 prefix>/`
-/// under the workspace root.
+/// First 16 hex digits of the SHA-256 over the emulator sources and this crate's `lib.rs` (the
+/// code that produces fixtures), computed by `build.rs`.
+pub const EMU_HASH: &str = env!("MC_DIFF_EMU_HASH");
+
+/// The cache directory of fixture `name`:
+/// `target/mc-diff/fixtures/<name>-<elf sha256 prefix>-<EMU_HASH>/` under the workspace root.
 pub fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/mc-diff/fixtures")
-        .join(format!("{name}-{}", elf_hash_prefix()))
+        .join(format!("{name}-{}-{EMU_HASH}", elf_hash_prefix()))
 }
 
 /// First 12 hex digits of the ELF's SHA-256, so a rebuilt firmware never reuses a fixture.
@@ -72,8 +76,8 @@ fn elf_hash_prefix() -> &'static str {
 ///
 /// The result is saved to [`fixture_dir`]`(name)`; when that directory exists it is loaded
 /// instead (10x faster or more than building). A fixture name must always be used with the
-/// same parameters (checked). The cache is keyed by name, parameters and firmware only: after
-/// changing how fixtures are built, delete `target/mc-diff/fixtures`. Panics on any emulator
+/// same parameters (checked). The cache is keyed by name, firmware and emulator sources
+/// ([`EMU_HASH`]); the parameters are checked. Panics on any emulator
 /// error.
 pub fn fixture(name: &str, program: u8, knobs: &Knobs, warmup_blocks: usize) -> Machine {
     let dir = fixture_dir(name);
@@ -421,5 +425,18 @@ pub fn region(r: &[(u32, Vec<u8>)], addr: u32, len: usize) -> &[u8] {
     match found {
         Some(bytes) => bytes,
         None => panic!("no captured region holds {addr:#010x}+{len:#x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_dir_changes_with_the_emulator() {
+        let dir = fixture_dir("x");
+        assert!(dir.to_string_lossy().ends_with(&format!("-{EMU_HASH}")));
+        assert_eq!(EMU_HASH.len(), 16);
+        assert!(EMU_HASH.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
