@@ -6,7 +6,8 @@ submodule `firmware/bsp`. Pendel's own files keep their licence and notices (`LI
 
 Changed or added here:
 
-- `src/dsp/pd_mosaic.[ch]`: the MOSAIC, ARP, HAZE, TUNNEL and STRUM effects, A–D each (new).
+- `src/dsp/pd_mosaic.[ch]`: the pedal's eleven effects (MOSAIC, ARP, INTERRUPT, BLOCKS, GLIDE, SEQ, HAZE, TUNNEL, STRUM,
+  PATTERN, WARP), A–D each (new). Written from the readings in `re/findings/preset-*.md`; approximations.
 - `src/app/microcosm.c`: a Microcosm-only app, built in place of `src/app/app.c`, with the pedal's MIDI map (new).
 - `firmware/pa/main.c`: MIDI clock and the other real-time messages reach the app.
 - `tests/test_mosaic.c`, `tests/mc_render.c`, `sim/microcosm.html` (new).

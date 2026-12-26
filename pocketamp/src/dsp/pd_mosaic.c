@@ -22,10 +22,11 @@
 #define MIN_LEN 512u           /* the shortest grain */
 #define ARP_HIST 8u            /* onsets ARP keeps: its patterns reach 8 back */
 #define ARP_NONE 255u
+#define TAPS 8u                /* PATTERN's and WARP's taps (the eighth is never in play) */
 #define WET_TRIM 32768         /* Q15: the grains' sum as it is (level with the engine on the same notes) */
 
 enum { SP_NORMAL, SP_DOUBLE, SP_QUAD, SP_HALF };
-enum { W_FLAT, W_RISE, W_TRIANGLE, W_DECAY };
+enum { W_FLAT, W_RISE, W_TRIANGLE, W_DECAY, W_TRAP };
 
 /* each preset's speed per voice, as the engine's speed sets (A normal and double, B normal and half, C double, D half,
  * normal, double and quad; voices 9 and 10 normal except in C) */
@@ -73,6 +74,7 @@ typedef struct {
     uint32_t trig;             /* the step it was last triggered at */
     int32_t q;                 /* Q15: the low-pass's resonance (ARP C) */
     uint8_t bp;                /* the low-pass as a band-pass (TUNNEL C) */
+    uint8_t law, rel;          /* SEQ: how the filter moves along the grain; released: fading out */
     uint8_t rev, seg;          /* read backwards; fade every pass of the source (the grains that repeat) */
     uint32_t finv;             /* 2^20 / the fade's length, for seg */
 } mvoice;
@@ -132,6 +134,15 @@ typedef struct {
     uint8_t g_n, g_kind, g_newest[2];
     uint32_t g_ph, g_last2, g_sweep_t0, g_len, g_m;
     int32_t g_res, g_rnd_from, g_rnd_to;
+    /* PATTERN and WARP: the taps (how late, and where to in a cross-fade; level, cutoff, resonance, filter) */
+    uint32_t t_d[TAPS], t_to[TAPS], t_xf, t_step;
+    int32_t t_g[TAPS], t_c[TAPS], t_cw[TAPS], t_q[TAPS], t_qw[TAPS], t_k[TAPS], t_lp[TAPS], t_lp2[TAPS];
+    int32_t t_fb, t_fbl, t_fbh, t_env, t_lfo, t_hold, t_level;
+    uint8_t t_on, t_n, t_fbtap, t_div, t_dir, t_bp;
+    /* BLOCKS and INTERRUPT: the run of short grains; INTERRUPT: how much of the playing passes; the effect last step */
+    uint32_t r_t0, r_next, r_left, r_every, r_len;
+    uint8_t r_kind, r_dir, fx_last;
+    int32_t live;
     /* the echo, the filter, the room */
     uint32_t dw, dtime;
     int32_t dlp, f1, f2;
@@ -237,7 +248,10 @@ static void derive(mosaic_t *m)
     m->a_win = 4u * t + (((60u * t >> 4) * (uint32_t)rep) >> 11);
     m->a_inv_win = (1u << 23) / m->a_win;
 
-    if (m->effect == PD_MOS_FX_TUNNEL || (m->effect == PD_MOS_FX_STRUM && (m->variant == 0 || m->variant == 2))) {
+    if (m->effect == PD_MOS_FX_TUNNEL || m->effect == PD_MOS_FX_GLIDE || m->effect == PD_MOS_FX_SEQ
+        || m->effect == PD_MOS_FX_PATTERN || m->effect == PD_MOS_FX_WARP || m->effect == PD_MOS_FX_BLOCKS
+        || m->effect == PD_MOS_FX_INTERRUPT
+        || (m->effect == PD_MOS_FX_STRUM && (m->variant == 0 || m->variant == 2))) {
         m->dly_level = m->dly_fb = 0;
     } else if (m->effect == PD_MOS_FX_STRUM && m->variant == 1) {   /* B: a 15 ms echo */
         m->dly_want = m->fs2 * 15u / 1000u;
@@ -251,6 +265,8 @@ static void derive(mosaic_t *m)
         m->dly_level = act < 16384 ? 0 : ((act - 16384) * 2 * (32767 - space)) >> 15;
         m->dly_fb = rep < 16384 ? 0 : ((rep - 16384) * 26214) >> 15;
     }
+    if (m->effect == PD_MOS_FX_INTERRUPT && m->variant == 2)   /* C's echo: 107 ms; its level and feedback each step */
+        m->dly_want = m->fs2 * 107u / 1000u;
     if (m->effect == PD_MOS_FX_HAZE) {                     /* its echo: a step long; A's with Repeats, the cloud's less with Space */
         t = m->sp;
         while (t >= m->dly_len - 1u)
@@ -351,6 +367,20 @@ static void mos_reset(void *st)
     m->g_newest[0] = m->g_newest[1] = ARP_NONE;
     m->g_ph = m->g_last2 = m->g_sweep_t0 = m->g_len = m->g_m = 0;
     m->g_res = m->g_rnd_from = m->g_rnd_to = 0;
+    for (i = 0; i < TAPS; i++) {
+        m->t_d[i] = m->t_to[i] = 16u;
+        m->t_g[i] = m->t_q[i] = m->t_qw[i] = m->t_lp[i] = m->t_lp2[i] = 0;
+        m->t_c[i] = m->t_cw[i] = 15401;
+        m->t_k[i] = 32768;
+    }
+    m->t_xf = m->t_step = 0;
+    m->t_fb = m->t_fbl = m->t_fbh = m->t_env = m->t_lfo = m->t_level = 0;
+    m->t_hold = 32767;
+    m->t_on = m->t_n = m->t_fbtap = m->t_div = m->t_dir = m->t_bp = 0;
+    m->r_t0 = m->r_next = m->r_left = m->r_every = m->r_len = 0;
+    m->r_kind = m->r_dir = 0;
+    m->fx_last = 255;
+    m->live = 0;
     m->dw = 0;
     m->dtime = m->dly_want;
     m->dlp = m->f1 = m->f2 = 0;
@@ -721,7 +751,8 @@ static void gv_start(mosaic_t *m, unsigned k, uint32_t base, uint32_t len_src, u
     v->lp = v->lp2 = 0;
     v->lpk = voice_k(m->g_cut);
     v->q = 0;
-    v->bp = 0;
+    v->bp = v->law = v->rel = 0;
+    v->phase_inc = 0x80000000u / out_len;
     v->rev = (uint8_t)(rev != 0);
     v->seg = 1;
     v->finv = (1u << 20) / fade;
@@ -1201,6 +1232,763 @@ static void strum_tick(mosaic_t *m, int onset)
     granule_tail(m);
 }
 
+/* GLIDE, from the firmware's code (re/findings/preset-glide.md; a first reading): every quarter of a beat a grain a
+ * beat long starts at the newest onset, so four overlap; all of them bend together along one ramp that starts again
+ * every two steps. Activity sets how long the bend takes (none below 5 %); Shape its direction: there and back in
+  * turn (flat, at once; triangle), always up (rise), always down (decay).
+ *   A: an octave down to the note.  B: an octave down to an octave up.  C: the note to an octave up.
+ *   D: two groups of three voices, one rising from an octave down as the other falls to it. */
+static void glide_tick(mosaic_t *m, int onset)
+{
+    static const uint32_t LO[4] = { 1u << 15, 1u << 15, 1u << 16, 1u << 15 }, HI[4] = { 1u << 16, 2u << 16, 2u << 16, 1u << 16 };
+    int32_t act = m->p[PD_MOS_ACTIVITY], rec = onset_recency(m), x, c;
+    uint32_t cyc = 2u * m->sp / TICK, T, t, len = m->beat, every = m->beat / (4u * TICK), want[2];
+    unsigned k, grp, n = m->nactive;
+    int wet = m->p[PD_MOS_MIX] > 3277, up;
+
+    if (cyc < 8u)
+        cyc = 8u;
+    if (++m->g_ph >= cyc) {
+        m->g_ph = 0;
+        m->g_kind ^= 1u;
+    }
+    T = m->shape == W_FLAT ? H(20) + ((H(9580) * (uint32_t)act) >> 15) : (uint32_t)(((m->sp >> 4) * (uint32_t)act) >> 11);
+    if (T < H(50))
+        T = H(50);
+    t = m->g_ph * TICK;
+    x = t >= T ? 32767 : (int32_t)((t >> 2) * 32767u / ((T >> 2) + 1u));
+    up = m->shape == W_RISE ? 1 : m->shape == W_DECAY ? 0 : m->g_kind;
+    if (!up)
+        x = 32767 - x;
+    if (act <= 1638)
+        x = 0;
+    want[0] = LO[m->variant] + (uint32_t)((((int32_t)(HI[m->variant] - LO[m->variant]) >> 4) * x) >> 11);
+    want[1] = (1u << 16) - (uint32_t)(((1 << 11) * x) >> 11);          /* D's second group: the note down to the octave */
+    for (grp = 0; grp < 2u; grp++) {                       /* the rates slew: about an octave in 70 ms (D: 140 ms) */
+        uint32_t r = grp ? m->g_m : m->g_len, sl = m->variant == 3 ? 8u : 7u;
+        if (r < 1u << 14)
+            r = LO[m->variant];
+        if (r < want[grp]) {
+            r += (r >> sl) + 7u;
+            if (r > want[grp])
+                r = want[grp];
+        } else if (r > want[grp]) {
+            r -= (r >> sl) + 7u;
+            if (r < want[grp])
+                r = want[grp];
+        }
+        if (grp)
+            m->g_m = r;
+        else
+            m->g_len = r;
+    }
+
+    if (len > REC_LEN / 4u)
+        len = REC_LEN / 4u;
+    if (every < 8u)
+        every = 8u;
+    for (grp = 0; grp < (m->variant == 3 ? 2u : 1u); grp++) {
+        uint32_t *last = grp ? &m->g_last2 : &m->g_last;
+        unsigned first = m->variant == 3 ? grp * 4u : 0, end = m->variant == 3 ? first + 3u : 8u;
+        if (onset && wet) {
+            *last = m->now;
+            continue;
+        }
+        if (!(onset || m->now - *last >= every) || !(m->onset_valid || m->hold))
+            continue;
+        for (k = first; k < end && m->v[k].active; k++) {
+        }
+        if (k < end && n < VOICE_CAP) {
+            gv_start(m, k, back(m->wp, onset_dist(m, 1, 16u)), REC_LEN / 2u, len, grp ? m->g_m : m->g_len, 0, FADE, 0);
+            if (m->v[k].active && m->v[k].trig == m->now) {
+                m->v[k].seg = 0;
+                set_window(&m->v[k], W_TRAP);
+                n++;
+            }
+            *last = m->now;
+        }
+    }
+
+    if (++m->g_n >= 2u) {
+        int32_t close = rec > 8191 ? 32767 : rec * 4;
+        m->g_n = 0;
+        for (k = 0; k < VOICES; k++) {
+            mvoice *v = &m->v[k];
+            uint32_t r = m->variant == 3 && k >= 4u ? m->g_m : m->g_len, pos, ahead;
+            int32_t goal = ((close * recency(m, m->now - v->trig)) >> 15) << 8;
+            if (!m->hold)
+                v->gain += (goal - v->gain) / 24;
+            /* the bend; a voice that has caught up with what is being written rides behind it at speed */
+            pos = v->base + v->step;
+            if (pos >= REC_LEN)
+                pos -= REC_LEN;
+            ahead = m->wp >= pos ? m->wp - pos : m->wp + REC_LEN - pos;
+            v->rate = r > 1u << 16 && ahead < 6u * TICK + MARGIN ? 1u << 16 : r;
+            c = r < 1u << 16 ? 32767 - (int32_t)(((1u << 16) - r) >> 2) : 32767 - (int32_t)((r - (1u << 16)) >> 3);
+            v->lpk = voice_k(c);
+            v->q = m->variant == 3 ? 0 : 18022;
+        }
+    }
+    m->level = m->variant == 3 ? 18432 : 20480;      /* (0.45 and 0.5 in the engine; here four voices, not eight) */
+    granule_tail(m);
+}
+
+/* a grain's length cut so that reading it at 2^shift times the speed never reaches what is being written, `d` behind */
+static uint32_t fit_len(uint32_t d, uint32_t len, unsigned shift)
+{
+    uint32_t most = d > 2u * MARGIN ? d - 2u * MARGIN : 0;
+    if (shift == 1u)
+        most *= 2u;                                        /* the reader gains half of what it reads */
+    else if (shift == 2u)
+        most += most / 3u;                                 /* three quarters */
+    return len > most ? most : len;
+}
+
+/* one grain for SEQ: at the newest onset, `extra` before it; amp and filter law kept on the voice */
+static int seq_grain(mosaic_t *m, unsigned first, unsigned end, uint32_t len, uint32_t reps, uint32_t rate, unsigned shift,
+                     uint32_t extra, unsigned win, unsigned law, int32_t amp)
+{
+    unsigned k;
+    uint32_t d = onset_dist(m, 1, extra), out;
+    for (k = first; k < end && m->v[k].active; k++) {
+    }
+    if (k >= end || m->nactive >= VOICE_CAP || !(m->onset_valid || m->hold))
+        return -1;
+    if (shift)
+        len = fit_len(d, len, shift);
+    if (len > REC_LEN / 4u)
+        len = REC_LEN / 4u;
+    out = rate == 1u << 15 ? len * 2u : (len * reps) >> shift;
+    gv_start(m, k, back(m->wp, d), len, out, rate, 0, FADE, 0);
+    if (!m->v[k].active || m->v[k].trig != m->now)
+        return -1;
+    set_window(&m->v[k], win);
+    m->v[k].law = (uint8_t)law;
+    m->v[k].rel = 0;
+    m->v[k].target = amp;
+    m->nactive++;
+    return (int)k;
+}
+
+/* SEQ, from the firmware's code (re/findings/preset-seq.md; a first reading): the newest note, a grain a step.
+ *   A: one grain a step, each with its own cutoff and resonance (wider with Activity); a new grain ends the last.
+ *   B: a note at half speed a step (sometimes, with Activity, at speed); above Activity 0.6 a drone under it.
+ *   C: three layers: short band-passed repeats at double speed; a grain every half beat; a quad-speed run that opens.
+ *   D: three groups on every step: double speed; at speed, closing, in with Activity; half speed, quiet. */
+static void seq_tick(mosaic_t *m, int onset)
+{
+    int32_t act = m->p[PD_MOS_ACTIVITY], rec = onset_recency(m), close4 = rec > 8191 ? 32767 : rec * 4, a2 = act > 16383 ? 32767 : act * 2;
+    uint32_t sp = m->sp, per = sp, sub = (uint32_t)(m->p[PD_MOS_TIME] * PD_MOS_TIMES) >> 15;
+    unsigned k, n = m->nactive;
+    int step, r;
+
+    if (m->variant == 1 && sub <= 3u)
+        per = sp / 2u;
+    if (per < 16u * TICK)
+        per = 16u * TICK;
+    step = ++m->g_ph >= per / TICK || (onset && m->variant != 3);
+    if (step)
+        m->g_ph = 0;
+
+    if (m->variant == 0) {
+        if (step) {
+            uint32_t hi = 90u - ((50u * (uint32_t)a2) >> 15);
+            int32_t cut = 32767 - (int32_t)(((uint32_t)act * rnd(m, 10, hi + 1u)) / 100u);
+            int32_t q = (int32_t)(rnd(m, 0, ((85u * (uint32_t)act) >> 15) + 1u) * 327u);
+            if (m->g_newest[0] < VOICES)
+                m->v[m->g_newest[0]].rel = 1;
+            r = seq_grain(m, 0, VOICES, m->shape == W_TRIANGLE ? 2u * sp : sp, 1, 1u << 16, 0, 16u, m->shape, 0, 32767);
+            if (r >= 0) {
+                m->v[r].lpk = lut17(FILTER_K, cut);
+                m->v[r].q = q;
+                m->g_newest[0] = (uint8_t)r;
+            }
+        }
+    } else if (m->variant == 1) {
+        uint32_t len = sub >= 3u ? per : sp / 4u, age = m->now - m->onset_tick;
+        uint32_t span = (2u * ((((uint32_t)m->p[PD_MOS_REPEATS] * 32u + 16384u) >> 15) + 1u) + 1u) * (per / TICK);
+        int32_t x = age >= span ? 32767 : (int32_t)(age * 32767u / span), y, fade;
+        y = x < 3932 ? 32767 : ((32767 - x) * 37236) >> 15;  /* 1 until an eighth of the span, then down to nothing */
+        y = y > 32767 ? 32767 : y;
+        fade = (y * y) >> 15;
+        fade = m->hold ? 32767 : (fade * fade) >> 15;
+        if (step) {
+            uint32_t rate = rnd(m, 0, 100) < (45u * (uint32_t)act) >> 15 ? 1u << 16 : 1u << 15;
+            for (k = 0; k < 3u; k++)
+                m->v[k].rel = 1;
+            r = seq_grain(m, 0, 3, len, 1, rate, 0, 16u, m->shape, 1, 32767);
+            if (r >= 0 && rate == 1u << 16)
+                m->v[r].out_len = len, m->v[r].phase_inc = 0x80000000u / len;
+        }
+        if (act > 19660 && m->now - m->g_last2 >= H(3407) / TICK) {     /* the drone */
+            r = seq_grain(m, 4, 10, H(20440), 1, 1u << 16, 0, 0, W_TRIANGLE, 5, ((act > 24575 ? 4915 : act - 19660) * 6) + 3277 > 32767 ? 32767 : ((act > 24575 ? 4915 : act - 19660) * 6) + 3277);
+            if (r >= 0)
+                m->v[r].lpk = lut17(FILTER_K, 19660);
+            m->g_last2 = m->now;
+        }
+        close4 = (rec * fade) >> 15;                       /* B: the closeness itself, with the fade */
+    } else if (m->variant == 2) {
+        uint32_t P = (m->shape == W_FLAT ? 1u : m->shape == W_TRIANGLE ? 32u : 16u) * (m->beat / TICK);
+        int32_t lfo, f;
+        if (++m->g_sweep_t0 >= P) {
+            m->g_sweep_t0 = 0;
+            m->g_rnd_to = 6554 + (int32_t)((rnd(m, 0, 32768) * 3u) / 5u);
+        }
+        lfo = (int32_t)(m->g_sweep_t0 * 32767u / P);
+        f = m->shape == W_FLAT ? m->g_rnd_to : m->shape == W_DECAY ? 32767 - lfo : m->shape == W_RISE ? lfo
+            : lfo < 16384 ? lfo * 2 : 65534 - lfo * 2;
+        m->g_res += ((f - m->g_res) * 3142) >> 15;
+        if (step && !onset) {
+            r = seq_grain(m, 0, 4, rnd(m, H(1200), sp > H(1200) ? sp : H(1200) + 1u), rnd(m, 0, 13) + 1u, 2u << 16, 1,
+                          rnd(m, H(300), H(500)), W_FLAT, 0, act > 16383 ? 16384 - (act - 16384) / 2 : 16384);
+            if (r >= 0) {
+                m->v[r].bp = 1;
+                m->v[r].q = 26214;
+                if (m->v[r].out_len > 2u * m->fs2)
+                    m->v[r].out_len = 2u * m->fs2;
+            }
+            if (m->g_newest[1] < VOICES)
+                m->v[m->g_newest[1]].rel = 1;
+            r = seq_grain(m, 9, 11, 2u * sp, 5, 4u << 16, 2, 16u, W_FLAT, 4, a2);
+            if (r >= 0)
+                m->g_newest[1] = (uint8_t)r;
+        }
+        if (onset || m->now - m->g_last2 >= m->beat / (2u * TICK)) {
+            if (m->g_newest[0] < VOICES)
+                m->v[m->g_newest[0]].rel = 1;
+            r = seq_grain(m, 5, 9, m->beat / 2u, 1, 1u << 16, 0, 16u, m->shape, 0, a2);
+            if (r >= 0)
+                m->g_newest[0] = (uint8_t)r;
+            m->g_last2 = m->now;
+        }
+        for (k = 0; k < 4u; k++)
+            if (m->v[k].active)
+                m->v[k].lpk = lut17(FILTER_K, 3277 + ((m->g_res * 26214) >> 15));
+        close4 = rec;                                      /* C: all of it with the recency itself */
+    } else if (step) {
+        static const uint8_t DRAW[4] = { 3, 4, 5, 6 };     /* halves: 1.5, 2, 2.5, 3 */
+        unsigned dr = DRAW[rnd(m, 0, 4)];
+        seq_grain(m, 0, 2, sp < H(7200) ? 4u * sp : 2u * sp, 1, 2u << 16, 1, 16u, W_FLAT, 1, (int32_t)rnd(m, 15, 101) * 327);
+        if (act > 16383)
+            seq_grain(m, 3, 5, sp, dr == 4u ? 2u : 1u, dr == 4u ? 2u << 16 : 1u << 16, dr == 4u, 16u, W_FLAT, 2,
+                      (((act - 16384) * 2) * (int32_t)rnd(m, 15, 101)) / 100);
+        seq_grain(m, 6, 8, sp, 1, 1u << 15, 0, 16u, W_FLAT, 3, (((a2 * 19660) >> 15) * (int32_t)rnd(m, 15, 101)) / 300);
+    }
+
+    /* the gains, and each voice's filter along its grain */
+    for (k = 0; k < VOICES; k++) {
+        mvoice *v = &m->v[k];
+        int32_t ph = (int32_t)(v->phase >> 16), goal = ((close4 * v->target) >> 15) << 8;
+        if (!v->active)
+            continue;
+        if (v->rel)
+            v->gain = (v->gain >> 3) * 7;
+        else
+            v->gain += (goal - v->gain) >> 2;
+        switch (v->law) {
+        case 1: v->lpk = lut17(FILTER_K, 32767 - ph / 2); break;
+        case 2: v->lpk = lut17(FILTER_K, ((32767 - ph) * 22937) >> 15); v->q = (ph * 21299) >> 15; break;
+        case 3: v->lpk = lut17(FILTER_K, 32767 - ph); v->q = 8192 + ph / 2; break;
+        case 4: v->lpk = lut17(FILTER_K, ph); break;
+        default: break;
+        }
+    }
+    m->level = ((24576 >> 2) * (32768 - (int32_t)(n > 8u ? 8u : n) * 1536)) >> 13;
+    granule_tail(m);
+}
+
+/* PATTERN and WARP, from the firmware's code (re/findings/preset-pattern.md, preset-warp.md; first readings): a delay
+ * of up to seven taps, each the input half a step times its row's number late. Activity: how many taps. Shape: their
+ * levels (alike, falling, a hump, rising). Repeats: the last tap fed back into what the taps read, so the whole
+ * pattern comes round again; less with Space.
+ *   PATTERN A B C D: the four rows; the quieter a tap the darker (not in D).
+ *   WARP A: the taps' filter opens with the playing.  B: each tap a band-pass that moves every half step.
+ *        C: three taps at most, and the last note again every step, falling an octave or climbing back.
+ *        D: three taps at most, fading against the last note an octave up, over eight steps.
+ * Held, the taps fade and the last note loops. */
+static const uint8_t TAP_ROWS[4][TAPS] = { { 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 3, 5, 7, 8, 10, 11, 12 },
+                                           { 1, 2, 3, 6, 8, 10, 11, 13 }, { 4, 6, 7, 8, 9, 12, 16, 18 } };
+static const uint8_t TAP_HUMP[7][7] = { { 100 }, { 75, 25 }, { 33, 100, 33 }, { 25, 75, 75, 25 }, { 25, 75, 100, 75, 25 },
+                                        { 67, 29, 100, 100, 67, 33 }, { 33, 67, 100, 100, 100, 67, 33 } };
+static const uint8_t TAP_RISE[7][7] = { { 100 }, { 67, 100 }, { 33, 67, 100 }, { 33, 67, 75, 100 }, { 33, 67, 75, 90, 100 },
+                                        { 33, 50, 67, 75, 90, 100 }, { 33, 50, 67, 75, 90, 95, 100 } };
+
+static void taps_tick(mosaic_t *m, int onset)
+{
+    static const uint16_t ENV_UP[4] = { 785, 119, 66, 4434 }, ENV_DN[4] = { 1, 1170, 66, 119 };   /* by m->shape */
+    int warp = m->effect == PD_MOS_FX_WARP;
+    int32_t act = m->p[PD_MOS_ACTIVITY], rep = m->p[PD_MOS_REPEATS], want, lfo = 32767;
+    const uint8_t *row = TAP_ROWS[warp ? 0 : m->variant];
+    uint32_t half = m->sp / 2u, sp = m->sp;
+    unsigned n = warp && m->variant >= 2 ? (unsigned)((2 * act + 16384) >> 15) : (unsigned)((6 * act + 16384) >> 15), i, k;
+    int r;
+
+    if (n > 6u)
+        n = 6u;
+    while ((uint32_t)row[6] * half + 8u * MARGIN > REC_LEN)   /* the row has to fit in the memory */
+        half >>= 1;
+    if (half < 32u)
+        half = 32u;
+    if (!m->t_xf) {                                        /* a tap's time changes in a cross-fade (core) */
+        int moved = 0;
+        for (i = 0; i < TAPS; i++) {
+            m->t_to[i] = (uint32_t)row[i] * half + 16u;
+            moved |= m->t_to[i] != m->t_d[i];
+        }
+        if (moved)
+            m->t_xf = m->t_on ? XF : 1u;
+    }
+    m->t_on = 1;
+    m->t_n = (uint8_t)n;
+    if (m->hold)
+        m->t_hold = m->t_hold > 2949 ? m->t_hold - 2949 : 0;
+    else
+        m->t_hold = m->t_hold < 32735 ? m->t_hold + 33 : 32767;
+
+    /* the envelope WARP A follows, and D's slow sine */
+    want = m->det * 3 > 32767 ? 32767 : m->det * 3;
+    m->t_env += (((want << 8) - m->t_env) >> 8) * (want << 8 > m->t_env ? ENV_UP[m->shape] : ENV_DN[m->shape]) >> 7;
+    if (onset) {
+        m->t_step = 0;
+        m->t_dir ^= 1u;
+    }
+    if (warp && m->variant == 3) {
+        uint32_t P = 8u * (sp / TICK < 4u ? 4u : sp / TICK), ph;
+        if (++m->g_sweep_t0 >= P)
+            m->g_sweep_t0 = 0;
+        ph = m->g_sweep_t0 * 32767u / P;
+        lfo = (int32_t)((ph * (32767u - ph)) >> 13);       /* 4 p (1 - p) */
+        if (lfo > 32767)
+            lfo = 32767;
+    }
+    m->t_lfo = (lfo * m->t_hold) >> 15;
+
+    if (++m->t_div >= 3u) {                                /* the taps' levels and filters glide */
+        m->t_div = 0;
+        for (i = 0; i < TAPS; i++) {
+            int32_t g = m->t_g[i], c = m->t_c[i], cw;
+            want = i > n ? 0 : m->shape == W_FLAT ? 32767 : m->shape == W_DECAY ? 32767 - (int32_t)(i * 32767u / (n + 1u))
+                 : ((m->shape == W_TRIANGLE ? TAP_HUMP : TAP_RISE)[n][i] * 32767) / 100;
+            if (g < want) {
+                g += g / 100 + 4;
+                if (g > want)
+                    g = want;
+            } else if (g > want) {
+                g -= g / 100 + 4;
+                if (g < want)
+                    g = want;
+            }
+            m->t_g[i] = g;
+            if (warp && m->variant == 0) {
+                cw = 9175 + (((m->t_env >> 8) * 23592) >> 15);
+                c += ((cw - c) * 9830) >> 15;
+                m->t_q[i] = 16384;
+            } else if (warp && m->variant == 1) {
+                c += ((m->t_cw[i] - c) * 4915) >> 15;
+                m->t_q[i] += ((m->t_qw[i] - m->t_q[i]) * 4915) >> 15;
+            } else {
+                cw = !warp && m->variant == 3 ? 32767 : 15401 + ((want * 11796) >> 15);
+                c += cw > c ? ((cw - c) >> 8) + 1 : -(((c - cw) >> 8) + 1);
+                if (!warp && m->variant == 3)
+                    c = 32767;
+                m->t_q[i] = 8192;
+            }
+            m->t_c[i] = c = pd_clamp(c, 0, 32767);
+            m->t_k[i] = lut17(FILTER_K, c);
+        }
+    }
+    m->t_bp = (uint8_t)(warp && m->variant == 1);
+    if (m->t_bp && (onset || !(m->t_step % (half / TICK < 4u ? 4u : half / TICK))))
+        for (i = 0; i < TAPS; i++) {
+            m->t_cw[i] = (int32_t)rnd(m, 15, 76) * 327;
+            m->t_qw[i] = (int32_t)rnd(m, 0, 66) * 327;
+        }
+
+    /* the feedback: of the last tap in play */
+    want = (((rep * 25559) >> 15) * (32767 - m->p[PD_MOS_SPACE])) >> 15;
+    m->t_fb += ((want - m->t_fb) * 3146) >> 15;
+    if (!(m->now % 10u))
+        m->t_fbtap = (uint8_t)n;
+    m->t_level = (24576 * (int32_t)(10u - n)) / 10;
+
+    /* voices 8 .. 10: the held note's loop; WARP C's and D's grains */
+    m->level = 32768;
+    if (m->hold) {
+        if (!(m->t_step % (sp / (2u * TICK) < 8u ? 8u : sp / (2u * TICK)))) {
+            r = seq_grain(m, 8, VOICES, sp, 1, 1u << 16, 0, 0, W_TRIANGLE, 0, 32767);
+            if (r >= 0)
+                m->v[r].lpk = 32768;
+        }
+        for (k = 8; k < VOICES; k++)
+            m->v[k].gain = (32767 - m->t_hold) << 8;
+    } else if (warp && m->variant == 2) {
+        uint32_t per = sp / TICK < 8u ? 8u : sp / TICK, age = (m->now - m->onset_tick) * TICK, t0 = (n + 1u) * half, rate;
+        int32_t p = age <= t0 ? 0 : age >= t0 + half ? 32767 : (int32_t)((age - t0) * 32767u / half);
+        if (m->t_step && !(m->t_step % per)) {
+            r = seq_grain(m, 8, VOICES, sp, 1, 1u << 16, 0, 16u, W_FLAT, 0, 32767);
+            if (r >= 0)
+                m->v[r].lpk = 32768;
+        }
+        rate = m->t_dir ? (1u << 15) + (uint32_t)p : (1u << 16) - (uint32_t)p;
+        for (k = 8; k < VOICES; k++) {
+            m->v[k].rate = rate;
+            m->v[k].gain = 12288 << 8;                     /* 0.375 */
+        }
+    } else if (warp && m->variant == 3) {
+        uint32_t per = 2u * sp / TICK < 16u ? 16u : 2u * sp / TICK;
+        if (onset || !(m->t_step % per)) {
+            r = seq_grain(m, 8, VOICES, 2u * sp, 2, 2u << 16, 1, 16u, W_FLAT, 0, 32767);
+            if (r >= 0)
+                m->v[r].lpk = lut17(FILTER_K, 22937);
+        }
+        for (k = 8; k < VOICES; k++)
+            m->v[k].gain = ((14746 * (32767 - lfo)) >> 15) << 8;   /* 0.5625 * 0.8 against the taps */
+    } else {
+        for (k = 8; k < VOICES; k++)
+            m->v[k].gain = 0;
+    }
+    m->t_step++;
+    granule_tail(m);
+}
+
+/* a run of short grains that BLOCKS and INTERRUPT break into: a roll back through the last notes, a sweep of ever
+ * closer (or wider) grains of the newest, a cascade of overlapping beats */
+enum { RUN_NONE, RUN_ROLL, RUN_SWEEP, RUN_CASCADE };
+
+static void run_start(mosaic_t *m, unsigned kind, uint32_t count)
+{
+    uint32_t len = m->beat / 4u;
+    m->r_kind = (uint8_t)kind;
+    m->r_t0 = m->r_next = m->now;
+    m->r_left = count;
+    if (kind == RUN_ROLL) {
+        while (len < H(2400))
+            len *= 2u;
+        m->r_every = (rnd(m, 0, 4) ? len : len / 2u) / TICK;
+    } else if (kind == RUN_SWEEP) {
+        len = m->beat / 8u < 256u ? 256u : m->beat / 8u;
+        m->r_left = rnd(m, 1, 3) * m->beat / TICK;         /* how long, in steps */
+        m->r_dir = (uint8_t)rnd(m, 0, 2);
+    } else {
+        len = m->beat;
+        m->r_every = rnd(m, 1, 4) * m->beat / (12u * TICK);
+    }
+    m->r_len = len;
+}
+
+static int run_tick(mosaic_t *m, int32_t gain)             /* 1 while one runs */
+{
+    static const uint8_t BACK[8] = { 1, 2, 3, 4, 4, 3, 2, 1 };
+    unsigned k;
+    uint32_t d, len = m->r_len;
+    if (!m->r_kind)
+        return 0;
+    if ((int32_t)(m->now - m->r_next) < 0)
+        return 1;
+    d = onset_dist(m, m->r_kind == RUN_ROLL ? BACK[(m->r_left - 1u) & 7u] : 1u, 0);
+    if (len + 2u * MARGIN > d)
+        len = d > 2u * MARGIN ? d - 2u * MARGIN : 0;
+    k = idle_voice(m, VOICES);
+    if (k < VOICES && m->nactive < VOICE_CAP && (m->onset_valid || m->hold)) {
+        gv_start(m, k, back(m->wp, d), len, len, 1u << 16, 0, FADE, gain << 8);
+        if (m->v[k].active && m->v[k].trig == m->now) {
+            m->v[k].rel = 2;                               /* keeps the gain it starts with */
+            m->nactive++;
+        }
+    }
+    if (m->r_kind == RUN_SWEEP) {
+        uint32_t age = m->now - m->r_t0, x = age >= m->r_left ? 32767u : age * 32767u / m->r_left, gap;
+        if (m->r_dir)
+            x = 32767u - x;
+        gap = ((m->r_len >> 4) * (1638u + ((x * 6554u) >> 15))) >> 11;   /* 0.05 .. 0.25 of a grain */
+        m->r_next = m->now + (gap / TICK < 2u ? 2u : gap / TICK);
+        if (age >= m->r_left)
+            m->r_kind = RUN_NONE;
+    } else {
+        m->r_next = m->now + (m->r_every < 2u ? 2u : m->r_every);
+        if (!--m->r_left)
+            m->r_kind = RUN_NONE;
+    }
+    return 1;
+}
+
+/* BLOCKS, from the firmware's code (re/findings/preset-blocks.md; a first reading): the step after a note, played
+ * again every step, as many times as Repeats says; the last of them fades. Shape: each block's window (rise: the
+ * blocks swell in). The filter closes a little as they fade.
+ *   A: with Activity, every other block an earlier note, and now and then a roll back through the last notes.
+ *   B: with Activity, blocks an octave down or up.
+ *   C: with Activity, a cascade or a roll after the first block, and a cutoff of its own each step.
+ *   D: a little of each: sweeps, cascades, rolls, resonance, and past Activity 0.64 low blocks and a crushed step. */
+static void blocks_tick(mosaic_t *m, int onset)
+{
+    static const uint8_t EARLIER[8] = { 1, 1, 2, 1, 1, 2, 3, 1 };
+    int32_t act = m->p[PD_MOS_ACTIVITY], rep = m->p[PD_MOS_REPEATS], e, p, want, T;
+    uint32_t sp = m->sp, per = sp / TICK < 8u ? 8u : sp / TICK, ratio = m->beat * 16u / sp, n, span, age;
+    unsigned k, cur, nv = m->nactive;
+    int running, slow;
+
+    n = (((((uint32_t)rep * 7u) >> 7) * ratio) >> 12) + 1u;
+    if (n > 32u)
+        n = 32u;
+    if (onset) {
+        if (m->g_newest[0] < VOICES)
+            m->v[m->g_newest[0]].rel = 1;
+        m->g_newest[0] = ARP_NONE;
+        m->g_snap = n;                                     /* blocks left */
+        m->g_snap_tick = 0;                                /* blocks since the note */
+        m->g_sweep_t0 = m->now;
+        m->g_ph = 0;
+        m->g_n = 0;                                        /* no run yet for this note */
+    }
+    if (m->hold)
+        m->g_snap = n;
+    running = run_tick(m, m->r_kind == RUN_CASCADE ? 16384 : 32767);   /* a cascade's beats overlap */
+    if (!running && !onset && ++m->g_ph >= per) {
+        m->g_ph = 0;
+        m->a_crush = 0;
+        if (m->g_snap && (m->onset_valid || m->hold)) {
+            uint32_t pct = m->variant == 0 ? (25u * (uint32_t)act) >> 15 : m->variant == 2 ? (act < 3277 ? 0 : (100u * (uint32_t)act) >> 15)
+                         : m->variant == 3 ? ((30u * (uint32_t)act) >> 15 > 15u ? 15u : (30u * (uint32_t)act) >> 15) : 0;
+            if (m->g_snap_tick && (!m->g_n || m->hold) && rnd(m, 0, 100) < pct) {
+                uint32_t roll = rnd(m, 0, 100);
+                unsigned kind = m->variant == 0 ? RUN_ROLL : m->variant == 2 ? (roll < 60u ? RUN_CASCADE : RUN_ROLL)
+                              : roll < 25u ? RUN_SWEEP : roll < 40u ? RUN_CASCADE : RUN_ROLL;
+                run_start(m, kind, n <= 2u ? 4u : n <= 5u ? 6u : 8u);
+                m->g_n = 1;
+            } else {
+                unsigned back_n = 1, up = 0;
+                uint32_t rate = 1u << 16, d, len = sp;
+                int32_t q = 0;
+                T = 32767;
+                if (m->variant == 0 && act >= 1638 && (m->g_snap_tick & 1u))
+                    back_n = EARLIER[rnd(m, 0, 8)];
+                if (m->variant == 1) {
+                    unsigned dn = rnd(m, 0, 100) < (50u * (uint32_t)act) >> 15;
+                    up = m->g_snap_tick >= 2u && rnd(m, 0, 100) < (50u * (uint32_t)act) >> 15;
+                    rate = dn == up ? 1u << 16 : dn ? 1u << 15 : 2u << 16;
+                    up = up && !dn;
+                }
+                if (m->variant == 2 && rnd(m, 0, 100) < (100u * (uint32_t)act) >> 15)
+                    T = (int32_t)rnd(m, 65, 101) * 327;
+                if (m->variant == 3) {
+                    if (rnd(m, 0, 100) < 30u)
+                        T = (int32_t)rnd(m, 65, 101) * 327;
+                    if (rnd(m, 0, 100) < (70u * (uint32_t)act) >> 15)
+                        q = (int32_t)rnd(m, 0, 71) * 327;
+                    if (act >= 21070) {
+                        uint32_t x = (uint32_t)(act - 21070) * 32767u / 11697u;
+                        if (rnd(m, 0, 100) < 7u + ((18u * x) >> 15))
+                            rate = 1u << 15;
+                        if (rnd(m, 0, 100) < 28u + ((72u * x) >> 15))
+                            m->a_crush = (uint8_t)rnd(m, 8, 16);
+                    }
+                }
+                m->g_res = T;
+                d = onset_dist(m, back_n, 0);
+                if (len + 2u * MARGIN > d)
+                    len = d > 2u * MARGIN ? d - 2u * MARGIN : 0;
+                k = idle_voice(m, VOICES);
+                if (k < VOICES && nv < VOICE_CAP) {
+                    gv_start(m, k, back(m->wp, d), len, len, rate, 0, FADE, 0);
+                    if (m->v[k].active && m->v[k].trig == m->now) {
+                        set_window(&m->v[k], m->shape == W_RISE ? W_FLAT : m->shape);
+                        m->v[k].q = q;
+                        m->v[k].law = (uint8_t)up;
+                        m->g_newest[0] = (uint8_t)k;
+                        nv++;
+                    }
+                }
+                m->g_snap_tick++;
+                m->g_snap--;
+            }
+        }
+    }
+
+    /* the fade over the note's blocks; the block playing has it, the ones before die away */
+    span = (n + 1u) * per;
+    age = m->now - m->g_sweep_t0;
+    p = age >= span ? 32767 : (int32_t)(age * 32767u / span);
+    e = m->shape == W_RISE ? (p > 16383 ? 32767 : p * 2) : p < 28671 ? 32767 : (32767 - p) * 8;
+    if ((m->shape == W_FLAT || m->shape == W_DECAY) && m->env_f > 4 * ONSET_FLOOR && m->onset_valid)
+        e = 32767;
+    if (m->hold)
+        e = 32767;
+    else if (!m->onset_valid)
+        e = 0;
+    T = m->g_res ? m->g_res : 32767;
+    want = (T * (22937 + ((e * 9830) >> 15))) >> 15;
+    m->g_cut += want > m->g_cut ? (want - m->g_cut) / 100 + 1 : -((m->g_cut - want) / 100 + 1);
+    m->g_cut = pd_clamp(m->g_cut, 0, 32767);
+    slow = m->shape == W_TRIANGLE || m->r_kind == RUN_CASCADE;
+    cur = m->g_newest[0];
+    for (k = 0; k < VOICES; k++) {
+        mvoice *v = &m->v[k];
+        if (!v->active)
+            continue;
+        if (k == cur && !v->rel)
+            v->gain = e << 8;
+        else if (v->rel != 2 || !e)
+            v->gain = (v->gain >> 10) * (slow ? 1019 : 925);
+        v->lpk = lut17(FILTER_K, v->law && m->g_cut > 26214 ? 26214 : m->g_cut);
+    }
+    m->level = ((24576 >> 2) * (32768 - (int32_t)(nv > 8u ? 8u : nv) * 1536)) >> 13;
+    granule_tail(m);
+}
+
+/* INTERRUPT, from the firmware's code (re/findings/preset-interrupt.md; a first reading): the playing passes
+ * through until a note sets off an interrupt (more often with Repeats): for one to three bars a slice of that note
+ * loops in its place. Activity: shorter slices, and each preset's extra. Shape: the slice's window, and whether the
+ * interrupt fades in (rise) or out (decay). With MIX below the middle the loops are added to the playing.
+ *   A: plain; above Activity 0.5 some start with a stutter back through the last notes.
+ *   B: the loop changes speed like a tape (half, double), and is crushed as it does.
+ *   C: an echo opens over the interrupt, and the filter closes and rings.
+ *   D: crushed: the hold changes every step, with a resonance of its own. */
+static void interrupt_tick(mosaic_t *m, int onset)
+{
+    int32_t act = m->p[PD_MOS_ACTIVITY], rep = m->p[PD_MOS_REPEATS], f = m->g_res, env = 32767, ramp = 0, cut = 32767, q = 0;
+    int32_t a2 = act > 16383 ? 32767 : act * 2, d2 = act > 16384 ? (act - 16384) * 2 : 0;
+    uint32_t sp = m->sp, beat = m->beat, sub = (uint32_t)(m->p[PD_MOS_TIME] * PD_MOS_TIMES) >> 15;
+    uint32_t base = sub <= 1u ? 2u * beat : sub == 2u ? beat : beat / 2u, per = sp / TICK < 8u ? 8u : sp / TICK;
+    unsigned k, cur, on;
+    int running;
+
+    if (onset && !m->g_kind) {
+        unsigned o = rnd(m, 0, (unsigned)((5 * a2 + 16384) >> 15) + 1u), bars = rnd(m, 1, 4);
+        uint32_t one = sp < beat ? sp : beat, len;
+        len = o == 1u ? (2u * sp < beat ? 2u * sp : beat) : o == 2u ? (sp / 2u > beat / 8u ? sp / 2u : beat / 8u)
+            : o == 3u ? beat / 2u : o == 4u ? beat / 4u : one;
+        if (len < MIN_LEN)
+            len = MIN_LEN;
+        if (len > REC_LEN / 4u)
+            len = REC_LEN / 4u;
+        if (rep > 29491 || rnd(m, 0, 100) < 40u + ((60u * (uint32_t)rep) >> 15)) {
+            m->g_len = len;
+            m->g_next = m->now + (rep <= 29491 && !rnd(m, 0, 3) ? beat / TICK : 0);
+            m->g_last = m->g_next + (bars * base - H(768)) / TICK;
+            m->g_kind = 1;
+        }
+    }
+    if (m->g_kind == 1 && (int32_t)(m->now - m->g_next) >= 0) {
+        uint32_t pct = m->variant == 0 ? (40u * (uint32_t)d2) >> 15 : m->variant == 3 ? ((100u * (uint32_t)act) >> 15 > 50u ? 50u : (100u * (uint32_t)act) >> 15)
+                     : (40u * (uint32_t)act) >> 15;
+        m->g_kind = 2;
+        m->g_newest[0] = ARP_NONE;
+        if (rnd(m, 0, 100) < pct && m->now - m->g_sweep_t0 > 500u) {
+            int sweep = m->variant == 0 ? act > 24575 && !rnd(m, 0, 4) : m->variant == 3 && rnd(m, 0, 2);
+            run_start(m, sweep ? RUN_SWEEP : RUN_ROLL, 2u << rnd(m, 0, 3));
+            if (sweep)
+                m->g_sweep_t0 = m->now + m->r_left;        /* no other run for half a second after a sweep */
+        }
+    }
+    if (m->hold && m->g_len) {
+        m->g_kind = 2;
+        m->g_last = m->now + 1u;
+    }
+    if (m->g_kind == 2 && (int32_t)(m->now - m->g_last) >= 0)
+        m->g_kind = 0;
+    on = m->g_kind == 2;
+    f = on ? (f > 30719 ? 32767 : f + 2048) : f < 2048 ? 0 : f - 2048;   /* 16 ms across */
+    m->g_res = f;
+    if (on && !m->hold) {
+        uint32_t tot = m->g_last - m->g_next, age = m->now - m->g_next;
+        ramp = age >= tot ? 32767 : (int32_t)(age * 32767u / tot);
+        if (m->shape == W_RISE)
+            env = ramp > 16383 ? 32767 : ramp * 2;
+        else if (m->shape == W_DECAY)
+            env = ramp < 16384 ? 32767 : (32767 - ramp) * 2;
+    }
+
+    running = run_tick(m, f);
+    cur = m->g_newest[0];
+    if (on && !running && (m->onset_valid || m->hold)
+        && (cur >= VOICES || !m->v[cur].active || (m->shape == W_TRIANGLE && (m->now - m->g_snap_tick) * TICK * 2u >= m->g_len))) {
+        uint32_t d = onset_dist(m, 1, 0);
+        if (m->variant == 1 && (!m->g_last2 || m->now - m->g_snap > 1000u)) {
+            static const uint32_t RATES[4] = { 1u << 16, 1u << 15, 2u << 16, 1u << 15 };
+            int32_t a25 = act > 13106 ? 32767 : (act * 5) / 2;
+            m->g_last2 = RATES[rnd(m, 0, (unsigned)((3 * a25 + 16384) >> 15) + 1u)];
+            m->g_snap = m->now;
+        }
+        k = idle_voice(m, VOICES);
+        if (k < VOICES && m->nactive < VOICE_CAP) {
+            gv_start(m, k, back(m->wp, d), m->g_len, m->g_len, 1u << 16, 0, FADE, 0);
+            if (m->v[k].active && m->v[k].trig == m->now) {
+                set_window(&m->v[k], m->shape);
+                m->g_newest[0] = (uint8_t)(cur = k);
+                m->g_snap_tick = m->now;
+            }
+        }
+    }
+
+    /* each preset's own */
+    m->a_crush = 0;
+    if (m->variant == 1) {
+        uint32_t r = m->g_m ? m->g_m : 1u << 16, w = on && m->g_last2 ? m->g_last2 : 1u << 16, hold;
+        r = r < w ? (r + (r >> 3) + 16u > w ? w : r + (r >> 3) + 16u) : (r - (r >> 3) < w + 16u ? w : r - (r >> 3) - 16u);
+        m->g_m = r;
+        hold = r < 1u << 16 ? ((1u << 16) - r) >> 11 : (r - (1u << 16)) >> 12;   /* 0 .. 16 at an octave either way */
+        hold = (hold * (uint32_t)d2) >> 15;
+        if (on && hold > 1u)
+            m->a_crush = (uint8_t)hold;
+        cut = 22937 - (int32_t)hold * 102;
+        q = (int32_t)hold * 1434;
+        if (hold < 2u)
+            cut = 32767, q = 0;
+    } else if (m->variant == 2) {
+        int32_t t = ramp > 8191 ? 32767 : ramp * 4;
+        if (on) {
+            m->dly_level = ((d2 >> 1) * t) >> 15;
+            m->dly_fb = (((d2 * 13107) >> 15) * t) >> 15;
+            cut = 32767 - ((t * 11469) >> 15);
+            q = (t * 26214) >> 15;
+        } else {
+            m->dly_level = 0;
+        }
+    } else if (m->variant == 3) {
+        if (!(m->now % per) || !m->g_rnd_to) {
+            m->g_rnd_to = (int32_t)rnd(m, 8, 16);
+            m->g_rnd_from = (int32_t)rnd(m, 10, 81) * 327;
+        }
+        if (d2) {
+            int32_t hold = (m->g_rnd_to * d2) >> 15;
+            if (hold > 1)
+                m->a_crush = (uint8_t)hold;
+            cut = 30801 - hold * 287;
+            q = m->g_rnd_from;
+        }
+    }
+    if (m->g_len < H(12000)) {                             /* short slices are darker */
+        int32_t c = 22937 + (int32_t)((m->g_len > H(1200) ? m->g_len - H(1200) : 0) * 9830u / H(10800));
+        cut = cut < c ? cut : c;
+    }
+
+    for (k = 0; k < VOICES; k++) {
+        mvoice *v = &m->v[k];
+        if (!v->active)
+            continue;
+        if (!on)
+            v->gain = ((v->gain >> 8) * f >> 15) << 8;
+        else if (v->rel == 2)
+            v->gain = f << 8;
+        else if (k == cur)
+            v->gain = ((f * env) >> 15) << 8;
+        else
+            v->gain = (v->gain >> 10) * 922;
+        if (m->variant == 1) {                             /* the tape's speed; never past what is being written */
+            uint32_t pos = v->base + v->step, ahead;
+            if (pos >= REC_LEN)
+                pos -= REC_LEN;
+            ahead = m->wp >= pos ? m->wp - pos : m->wp + REC_LEN - pos;
+            v->rate = m->g_m > 1u << 16 && ahead < 6u * TICK + MARGIN ? 1u << 16 : m->g_m;
+        }
+        v->lpk = lut17(FILTER_K, cut);
+        v->q = q;
+    }
+    m->live = ((32768 - m->dry_g) * (32767 - ((f * env) >> 15))) >> 15;
+    m->level = 32768;
+    granule_tail(m);
+}
+
 static void tick(mosaic_t *m)
 {
     unsigned k, n = 0, free_v;
@@ -1238,6 +2026,28 @@ static void tick(mosaic_t *m)
         m->det += (m->env_f - m->det) >> 3;
     else
         m->det -= m->det >> 10;
+    if (m->effect != m->fx_last) {                         /* another effect: its clocks from nothing */
+        m->fx_last = m->effect;
+        m->g_next = m->g_last = m->g_snap = m->g_snap_tick = m->g_ph = m->g_last2 = m->g_sweep_t0 = m->g_len = m->g_m = 0;
+        m->g_n = m->g_kind = m->r_kind = m->a_crush = 0;
+        m->g_res = m->g_rnd_from = m->g_rnd_to = 0;
+        m->g_newest[0] = m->g_newest[1] = ARP_NONE;
+        derive(m);
+    }
+    m->live = 0;
+    if (m->effect == PD_MOS_FX_PATTERN || m->effect == PD_MOS_FX_WARP) {
+        taps_tick(m, onset);
+        return;
+    }
+    m->t_on = 0;
+    if (m->effect == PD_MOS_FX_BLOCKS) {
+        blocks_tick(m, onset);
+        return;
+    }
+    if (m->effect == PD_MOS_FX_INTERRUPT) {
+        interrupt_tick(m, onset);
+        return;
+    }
     if (m->effect == PD_MOS_FX_ARP) {
         arp_tick(m, onset);
         return;
@@ -1252,6 +2062,14 @@ static void tick(mosaic_t *m)
     }
     if (m->effect == PD_MOS_FX_STRUM) {
         strum_tick(m, onset);
+        return;
+    }
+    if (m->effect == PD_MOS_FX_GLIDE) {
+        glide_tick(m, onset);
+        return;
+    }
+    if (m->effect == PD_MOS_FX_SEQ) {
+        seq_tick(m, onset);
         return;
     }
     m->a_voice = ARP_NONE;
@@ -1338,6 +2156,7 @@ static inline int32_t voice_sample(mosaic_t *m, mvoice *v)
     case W_RISE: w = (int32_t)pw; break;
     case W_DECAY: w = 32767 - (int32_t)pw; break;
     case W_TRIANGLE: w = pw < 16384u ? (int32_t)(pw * 2u) : 65534 - (int32_t)(pw * 2u); break;
+    case W_TRAP: w = pw < 4096u ? (int32_t)(pw * 8u) : pw > 28671u ? (int32_t)((32767u - pw) * 8u) : 32767; break;
     default: w = 32767; break;
     }
     env = v->n < FADE ? (int32_t)(v->n << (15u - FADE_BITS)) : left <= FADE ? (int32_t)(left << (15u - FADE_BITS)) : 32767;
@@ -1390,6 +2209,30 @@ static int32_t core(mosaic_t *m, int32_t x)
         m->tick_n = 0;
         tick(m);
     }
+    if (m->t_on) {                                         /* PATTERN, WARP: the taps, and the last one fed back */
+        int32_t fbs = 0, f;
+        for (k = 0; k <= m->t_n || (k < TAPS && m->t_g[k]); k++) {
+            int32_t s = rec_get(m, back(m->wp, m->t_d[k]));
+            if (m->t_xf)
+                s += ((rec_get(m, back(m->wp, m->t_to[k])) - s) * (int32_t)(XF - m->t_xf)) >> XF_BITS;
+            if (m->t_q[k])
+                s = pd_clamp(s + (((m->t_lp[k] - m->t_lp2[k]) * m->t_q[k]) >> 15), -65535, 65535);
+            m->t_lp[k] += ((s - m->t_lp[k]) * m->t_k[k]) >> 15;
+            m->t_lp2[k] += ((m->t_lp[k] - m->t_lp2[k]) * m->t_k[k]) >> 15;
+            s = m->t_bp ? (m->t_lp[k] - m->t_lp2[k]) * 2 : m->t_lp2[k];
+            if (k == m->t_fbtap)
+                fbs = s;
+            sum += (s * ((m->t_g[k] * m->t_lfo) >> 15)) >> 15;
+        }
+        if (m->t_xf && !--m->t_xf)
+            for (k = 0; k < TAPS; k++)
+                m->t_d[k] = m->t_to[k];
+        sum = (sum * m->t_level) >> 15;
+        f = (pd_sat16(fbs) * m->t_fb) >> 15;               /* through a band: 0.35 .. 0.8 on the engine's scale */
+        m->t_fbl += ((f - m->t_fbl) * 20086) >> 15;
+        m->t_fbh += ((m->t_fbl - m->t_fbh) * 1911) >> 15;
+        x = pd_sat16(x + m->t_fbl - m->t_fbh);
+    }
     if (!m->hold)
         rec_put(m, m->wp, x);
     if (a > m->env_f)
@@ -1400,6 +2243,8 @@ static int32_t core(mosaic_t *m, int32_t x)
     for (k = 0; k < VOICES; k++)
         if (m->v[k].active)
             sum += voice_sample(m, &m->v[k]);
+    if (m->live)                                           /* INTERRUPT: the playing, where no loop stands in for it */
+        sum += (x * m->live) >> 15;
     sum = pd_sat16((pd_clamp(sum, -45000, 45000) * WET_TRIM) >> 15);
     if (m->a_crush) {                                      /* ARP D: the grains held a_crush samples at a time */
         if (++m->a_hold_n >= m->a_crush) {

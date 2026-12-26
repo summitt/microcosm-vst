@@ -81,7 +81,7 @@ it describes before the first install: that file restores your unit exactly.
 |---|---|
 | LEFT / RIGHT | move between the squares |
 | Knob | change the square in focus |
-| Knob push | on the effect square: next preset (MOSAIC A–D, ARP, HAZE, TUNNEL, STRUM); on TEMPO: tap; on HOLD: toggle |
+| Knob push | on the effect square: next preset (A–D of MOSAIC, ARP, INTERRUPT, BLOCKS, GLIDE, SEQ, HAZE, TUNNEL, STRUM, PATTERN, WARP in turn); on TEMPO: tap; on HOLD: toggle |
 | VOL+ | looper: record, then play, then overdub |
 | VOL− | looper: stop; tap again to play; hold 2 s to erase |
 | HOME | menu: master volume, colour, version |
@@ -97,5 +97,17 @@ The unit appears to the computer as a USB MIDI device and follows the Microcosm 
 | CC 10 / 11 / 12 / 13 | Time / Repeats / Space / Loop Level |
 | CC 48 | Hold (64 and up: on) |
 | CC 93 | tap tempo (two within 2 s set the beat) |
-| Program Change | ARP 0–3, MOSAIC 20–23, HAZE 24–27, TUNNEL 28–31, STRUM 32–35 |
+| Program Change | ARP 0–3, INTERRUPT 4–7, BLOCKS 8–11, GLIDE 12–15, SEQ 16–19, MOSAIC 20–23, HAZE 24–27, TUNNEL 28–31, STRUM 32–35, PATTERN 36–39, WARP 40–43 |
 | MIDI clock | sets the tempo (to the whole BPM), 40–240 BPM |
+
+### The effects
+
+All eleven of the pedal's effects are here, four presets each. They are written from readings of the pedal's code and
+sized to this hardware (mono, 3.85 s of memory), so they follow the pedal's behaviour without matching it sample for
+sample. INTERRUPT shows as INTRPT on its square.
+
+- ARP, BLOCKS and INTERRUPT work on the notes they hear: a note restarts their clock. With TIME at 1X and a note on
+  every beat there is no step left between the notes for ARP or BLOCKS to play in; set TIME to 2X or faster.
+- PATTERN and WARP are delays of up to seven taps. A row that is longer than the memory plays at double time.
+- INTERRUPT passes your playing through and replaces it with loops; turn MIX fully up to hear the replacement, or
+  leave it at the middle to have the loops added.
