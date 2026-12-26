@@ -73,6 +73,11 @@ function midi(data) { node && node.port.postMessage({ type: 'midi', data }); }
 
 async function start() {
   if (ctx) return;
+  /* the audio runs in an AudioWorklet: browsers give one only to https pages and to localhost */
+  if (!window.isSecureContext || !('audioWorklet' in AudioContext.prototype)) {
+    status.textContent = 'no audio here: open this page over https, or on the computer that serves it (localhost)';
+    return;
+  }
   ctx = new AudioContext({ sampleRate: 44118, latencyHint: 'interactive' });
   await ctx.audioWorklet.addModule('worklet.js?v=' + Date.now());
   const bytes = await (await fetch('microcosm.wasm', { cache: 'no-store' })).arrayBuffer();
