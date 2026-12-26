@@ -20,8 +20,8 @@
 
 enum { PD_MOS_PRESET, PD_MOS_ACTIVITY, PD_MOS_REPEATS, PD_MOS_SHAPE, PD_MOS_FILTER, PD_MOS_SPACE, PD_MOS_TIME,
        PD_MOS_MIX, PD_MOS_EFFECT, PD_MOS_PARAMS };
-enum { PD_MOS_PRESETS = 4, PD_MOS_SHAPES = 4, PD_MOS_TIMES = 6, PD_MOS_EFFECTS = 2 };
-enum { PD_MOS_FX_MOSAIC, PD_MOS_FX_ARP };          /* PD_MOS_EFFECT's choices; each has presets A .. D */
+enum { PD_MOS_PRESETS = 4, PD_MOS_SHAPES = 4, PD_MOS_TIMES = 6, PD_MOS_EFFECTS = 5 };
+enum { PD_MOS_FX_MOSAIC, PD_MOS_FX_ARP, PD_MOS_FX_HAZE, PD_MOS_FX_TUNNEL, PD_MOS_FX_STRUM };          /* PD_MOS_EFFECT's choices; each has presets A .. D */
 
 /* bytes of grain memory, at half the sample rate: two a sample (16-bit linear, the default) or, with PD_MOS_REC8, one
  * (8-bit mu-law: twice the time, with its noise). 170000 is 3.85 s, or 7.7 s in 8 bits: what the Pocket AMP's pool has

@@ -230,6 +230,24 @@ int main(int argc, char **argv)
     tap(APP_K_HOME);
     EXPECT(m->page == UI_PAGE_GRID, "not back HOME");
 
+    /* MIDI: the pedal's CC and program numbers; 25 clocks 0.4 s a beat apart: 150 BPM */
+    app_midi(0xB0, 6, 127);
+    app_midi(0xB0, 7, 127);
+    app_midi(0xB0, 5, 4);
+    app_midi(0xC0, 26, 0);
+    run(40);
+    EXPECT(!strcmp(card(0), "100%") && !strcmp(card(1), "DECAY") && !strcmp(card(4), "4X"), "MIDI CC: %s %s %s", card(0), card(1), card(4));
+    EXPECT(!strcmp(m->card_label[8], "HAZE") && !strcmp(card(8), "C"), "MIDI program 26: %s %s", m->card_label[8], card(8));
+    app_midi(0xC0, 33, 0);
+    for (int i = 0; i < 49; i++) {
+        app_midi(0xF8, 0, 0);
+        run(i % 3 == 2 ? 20 : 10);                         /* 40 ms / 3 a clock: 0.32 s a beat .. */
+    }
+    run(40);
+    EXPECT(!strcmp(m->card_label[8], "STRUM") && !strcmp(card(8), "B"), "MIDI program 33: %s %s", m->card_label[8], card(8));
+    EXPECT(!strcmp(card(9), "188") || !strcmp(card(9), "187"), "MIDI clock: TEMPO %s", card(9));
+    shot("11_midi");
+
     printf("%d of %d session checks failed\n", fails, checks);
     return fails != 0;
 }

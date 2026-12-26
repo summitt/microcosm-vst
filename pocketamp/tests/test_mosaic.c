@@ -161,6 +161,82 @@ int main(int argc, char **argv)
         snprintf(name, sizeof name, "arp_%s", NAMES[p]);
         write_wav(dir, name, y, N);
     }
+    /* HAZE: A smears what follows each note; B, C and D are clouds of grains */
+    for (int p = 0; p < 4; p++) {
+        char name[32];
+        int32_t peak = 0;
+        unsigned most = 0;
+        double in_rms, wet_rms, tail;
+        n = make();
+        set(&n, PD_MOS_EFFECT, choice(PD_MOS_FX_HAZE, PD_MOS_EFFECTS));
+        set(&n, PD_MOS_PRESET, choice(p, 4));
+        set(&n, PD_MOS_ACTIVITY, 24000);
+        set(&n, PD_MOS_REPEATS, 8000);
+        set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+        for (unsigned i = 0; i < N; i += S / 100) {
+            int32_t pk = run(&n, x + i, y + i, i + S / 100 <= N ? S / 100 : N - i, PD_BLOCK);
+            unsigned v = pd_mosaic_voices(n.state);
+            peak = pk > peak ? pk : peak;
+            most = v > most ? v : most;
+        }
+        in_rms = rms(x, 0, 8 * S);
+        wet_rms = rms(y, 3 * S, 8 * S);
+        tail = rms(y, 15 * S, 16 * S);
+        printf("  HAZE %s: at most %u voices, in %.1f dB, effect %.1f dB, peak %.1f dB, tail %.1f dB\n", NAMES[p], most,
+               db(in_rms), db(wet_rms), db(peak), db(tail));
+        CHECK(p == 0 ? most >= 2 && most <= 5 : most >= 4 && most <= 9, "HAZE %s: %u voices", NAMES[p], most);
+        CHECK(peak < 32768, "HAZE %s: the effect clips (%d)", NAMES[p], peak);
+        CHECK(db(wet_rms) > db(in_rms) - 16 && db(wet_rms) < db(in_rms) + 6, "HAZE %s: the effect's level", NAMES[p]);
+        CHECK(db(tail) < -50, "HAZE %s: it does not die away (%.1f dB)", NAMES[p], db(tail));
+        snprintf(name, sizeof name, "haze_%s", NAMES[p]);
+        write_wav(dir, name, y, N);
+    }
+    /* TUNNEL and STRUM: every preset sounds, stays in range and dies away; full-scale noise bursts do not clip */
+    for (int fx = PD_MOS_FX_TUNNEL; fx <= PD_MOS_FX_STRUM; fx++) {
+        const char *fxn = fx == PD_MOS_FX_TUNNEL ? "TUNNEL" : "STRUM";
+        for (int p = 0; p < 4; p++) {
+            char name[32];
+            int32_t peak = 0;
+            unsigned most = 0;
+            uint32_t seed = 11;
+            double in_rms, wet_rms, tail;
+            n = make();
+            set(&n, PD_MOS_EFFECT, choice(fx, PD_MOS_EFFECTS));
+            set(&n, PD_MOS_PRESET, choice(p, 4));
+            set(&n, PD_MOS_ACTIVITY, 24000);
+            set(&n, PD_MOS_REPEATS, 8000);
+            set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+            for (unsigned i = 0; i < N; i += S / 100) {
+                int32_t pk = run(&n, x + i, y + i, i + S / 100 <= N ? S / 100 : N - i, PD_BLOCK);
+                unsigned v = pd_mosaic_voices(n.state);
+                peak = pk > peak ? pk : peak;
+                most = v > most ? v : most;
+            }
+            in_rms = rms(x, 0, 8 * S);
+            wet_rms = rms(y, 3 * S, 8 * S);
+            tail = rms(y, 15 * S, 16 * S);
+            printf("  %s %s: at most %u voices, in %.1f dB, effect %.1f dB, peak %.1f dB, tail %.1f dB\n", fxn, NAMES[p], most,
+                   db(in_rms), db(wet_rms), db(peak), db(tail));
+            CHECK(most >= 2 && most <= 9, "%s %s: %u voices", fxn, NAMES[p], most);
+            CHECK(peak < 32768, "%s %s: the effect clips (%d)", fxn, NAMES[p], peak);
+            CHECK(db(wet_rms) > db(in_rms) - 18 && db(wet_rms) < db(in_rms) + 6, "%s %s: the effect's level (%.1f dB)", fxn, NAMES[p], db(wet_rms));
+            CHECK(db(tail) < -50, "%s %s: it does not die away (%.1f dB)", fxn, NAMES[p], db(tail));
+            snprintf(name, sizeof name, "%s_%s", fx == PD_MOS_FX_TUNNEL ? "tunnel" : "strum", NAMES[p]);
+            write_wav(dir, name, y, N);
+            n = make();
+            set(&n, PD_MOS_EFFECT, choice(fx, PD_MOS_EFFECTS));
+            set(&n, PD_MOS_PRESET, choice(p, 4));
+            set(&n, PD_MOS_SHAPE, choice(p, 4));
+            set(&n, PD_MOS_ACTIVITY, PD_PARAM_MAX);
+            set(&n, PD_MOS_REPEATS, PD_PARAM_MAX);
+            set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+            for (unsigned i = 0; i < 8 * S; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                y2[i] = i % (S / 3) < S / 10 ? (int16_t)(seed >> 16) : 0;
+            }
+            CHECK(run(&n, y2, y, 8 * S, PD_BLOCK) <= 32768, "%s %s: noise bursts leave the range", fxn, NAMES[p]);
+        }
+    }
     /* ARP C with full-scale noise: the resonant filter stays in range */
     {
         uint32_t seed = 7;

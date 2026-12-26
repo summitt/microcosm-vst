@@ -38,7 +38,7 @@ typedef struct {
 } par_t;
 
 static const char *const PRESET_NAMES[PD_MOS_PRESETS] = { "A", "B", "C", "D" };
-static const char *const EFFECT_NAMES[PD_MOS_EFFECTS] = { "MOSAIC", "ARP" };
+static const char *const EFFECT_NAMES[PD_MOS_EFFECTS] = { "MOSAIC", "ARP", "HAZE", "TUNNEL", "STRUM" };
 static const char *const SHAPE_NAMES[PD_MOS_SHAPES] = { "FLAT", "RISE", "TRI", "DECAY" };
 static const char *const TIME_NAMES[PD_MOS_TIMES] = { "1/4", "1/2", "1X", "2X", "4X", "8X" };
 static const char *const OFF_ON[2] = { "OFF", "ON" };
@@ -245,11 +245,70 @@ void app_keys(uint8_t down, uint32_t now_ms)
         pd_looper_press(loop.state);
 }
 
+/* MIDI over USB, as the pedal's: its CC numbers, its program numbers (4 an effect, A .. D), MIDI clock for the tempo.
+ *   CC 5 subdivision (0 .. 5)   6 Activity   7 Shape   8 Filter   9 Mix   10 Time   11 Repeats   12 Space
+ *   CC 13 Loop Level   48 Hold (64 and up: on)   93 tap tempo
+ *   Program: ARP 0 .. 3, MOSAIC 20 .. 23, HAZE 24 .. 27, TUNNEL 28 .. 31, STRUM 32 .. 35 (the others are not here yet)
+ *   Clock (F8, 24 a beat): the tempo, to the whole BPM, once a beat; Start and Continue put the beat light on it */
 void app_midi(uint8_t status, uint8_t d1, uint8_t d2)
 {
-    (void)status;
-    (void)d1;
-    (void)d2;
+    static const int8_t PC_FX[11] = { PD_MOS_FX_ARP, -1, -1, -1, -1, PD_MOS_FX_MOSAIC, PD_MOS_FX_HAZE, PD_MOS_FX_TUNNEL,
+                                      PD_MOS_FX_STRUM, -1, -1 };
+    static uint32_t clk_t0, clk_last, clk_n, tap_s;
+    int32_t v = (int32_t)d2 * 32767 / 127;
+    if (status == 0xF8u) {
+        if (clock_s - clk_last > PD_FS / 2u)               /* the clock had stopped */
+            clk_n = 0;
+        clk_last = clock_s;
+        if (!clk_n)
+            clk_t0 = clock_s;
+        if (++clk_n > 24u) {
+            uint32_t dt = clock_s - clk_t0;
+            if (dt >= PD_FS / 4u && dt <= PD_FS * 3u / 2u) {
+                uint32_t bpm10 = (PD_FS * 600u / dt + 5u) / 10u * 10u;
+                if (bpm10 != st.bpm10)
+                    tempo_set(bpm10);
+            }
+            clk_t0 = beat_origin = clock_s;
+            clk_n = 1;
+        }
+        return;
+    }
+    if (status == 0xFAu || status == 0xFBu) {
+        clk_n = 0;
+        beat_origin = clock_s;
+        return;
+    }
+    if ((status & 0xF0u) == 0xC0u) {
+        if (d1 < 44u && PC_FX[d1 / 4u] >= 0) {
+            ctl_set(PD_MOS_EFFECT, PC_FX[d1 / 4u]);
+            ctl_set(PD_MOS_PRESET, d1 % 4u);
+        }
+        return;
+    }
+    if ((status & 0xF0u) != 0xB0u)
+        return;
+    switch (d1) {
+    case 5: ctl_set(PD_MOS_TIME, d2 < PD_MOS_TIMES ? d2 : PD_MOS_TIMES - 1); break;
+    case 6: ctl_set(PD_MOS_ACTIVITY, v); break;
+    case 7: ctl_set(PD_MOS_SHAPE, d2 * PD_MOS_SHAPES / 128); break;
+    case 8: ctl_set(PD_MOS_FILTER, v); break;
+    case 9: ctl_set(PD_MOS_MIX, v); break;
+    case 10: ctl_set(PD_MOS_TIME, d2 * PD_MOS_TIMES / 128); break;
+    case 11: ctl_set(PD_MOS_REPEATS, v); break;
+    case 12: ctl_set(PD_MOS_SPACE, v); break;
+    case 13: ctl_set(C_LOOP, v); break;
+    case 48: ctl_set(C_HOLD, d2 >= 64u); break;
+    case 93: {
+        uint32_t dt = clock_s - tap_s;
+        if (tap_s && dt >= PD_FS / 4u && dt <= PD_FS * 2u)
+            tempo_set(PD_FS * 600u / dt);
+        tap_s = clock_s ? clock_s : 1u;
+        beat_origin = clock_s;
+        break;
+    }
+    default: break;
+    }
 }
 
 void app_power(int32_t level, int usb) { st.batt = (int8_t)(usb ? 4 : level < 0 ? -1 : level > 3 ? 3 : level); }
