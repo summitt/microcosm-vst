@@ -131,7 +131,7 @@ int main(int argc, char **argv)
     outdir = argv[1];
     app_init(0);
     m = app_model();
-    printf("Microcosm: %u B of the %u B arena (a %u s looper, MOSAIC and ARP)\n", app_arena_used(), 336u * 1024u, (unsigned)PD_LOOPER_SECONDS);
+    printf("Microcosm: %u B of the %u B arena (a %u s looper and the effects)\n", app_arena_used(), 336u * 1024u, (unsigned)PD_LOOPER_SECONDS);
     EXPECT(app_arena_used() > 0, "the looper and MOSAIC do not fit the arena");
     app_power(3, 0);
     run(200);
@@ -247,6 +247,23 @@ int main(int argc, char **argv)
     EXPECT(!strcmp(m->card_label[8], "STRUM") && !strcmp(card(8), "B"), "MIDI program 33: %s %s", m->card_label[8], card(8));
     EXPECT(!strcmp(card(9), "188") || !strcmp(card(9), "187"), "MIDI clock: TEMPO %s", card(9));
     shot("11_midi");
+
+    /* the effects after ARP in the pedal's order: programs 6 (INTERRUPT C), 9 (BLOCKS B), 14 (GLIDE C), 19 (SEQ D),
+     * 37 (PATTERN B), 42 (WARP C); then back */
+    {
+        static const struct { uint8_t pc; const char *fx, *preset; } PCS[6] = { { 6, "INTRPT", "C" }, { 9, "BLOCKS", "B" },
+            { 14, "GLIDE", "C" }, { 19, "SEQ", "D" }, { 37, "PATTERN", "B" }, { 42, "WARP", "C" } };
+        for (int i = 0; i < 6; i++) {
+            app_midi(0xC0, PCS[i].pc, 0);
+            run(40);
+            EXPECT(!strcmp(m->card_label[8], PCS[i].fx) && !strcmp(card(8), PCS[i].preset), "MIDI program %u: %s %s", PCS[i].pc,
+                   m->card_label[8], card(8));
+            if (i == 0)
+                shot("11b_interrupt");
+        }
+        app_midi(0xC0, 33, 0);
+        run(40);
+    }
 
     printf("%d of %d session checks failed\n", fails, checks);
     return fails != 0;

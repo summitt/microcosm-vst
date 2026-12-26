@@ -38,7 +38,7 @@ typedef struct {
 } par_t;
 
 static const char *const PRESET_NAMES[PD_MOS_PRESETS] = { "A", "B", "C", "D" };
-static const char *const EFFECT_NAMES[PD_MOS_EFFECTS] = { "MOSAIC", "ARP", "HAZE", "TUNNEL", "STRUM" };
+static const char *const EFFECT_NAMES[PD_MOS_EFFECTS] = { "MOSAIC", "ARP", "INTRPT", "BLOCKS", "GLIDE", "SEQ", "HAZE", "TUNNEL", "STRUM", "PATTERN", "WARP" };
 static const char *const SHAPE_NAMES[PD_MOS_SHAPES] = { "FLAT", "RISE", "TRI", "DECAY" };
 static const char *const TIME_NAMES[PD_MOS_TIMES] = { "1/4", "1/2", "1X", "2X", "4X", "8X" };
 static const char *const OFF_ON[2] = { "OFF", "ON" };
@@ -252,8 +252,8 @@ void app_keys(uint8_t down, uint32_t now_ms)
  *   Clock (F8, 24 a beat): the tempo, to the whole BPM, once a beat; Start and Continue put the beat light on it */
 void app_midi(uint8_t status, uint8_t d1, uint8_t d2)
 {
-    static const int8_t PC_FX[11] = { PD_MOS_FX_ARP, -1, -1, -1, -1, PD_MOS_FX_MOSAIC, PD_MOS_FX_HAZE, PD_MOS_FX_TUNNEL,
-                                      PD_MOS_FX_STRUM, -1, -1 };
+    static const int8_t PC_FX[11] = { PD_MOS_FX_ARP, PD_MOS_FX_INTERRUPT, PD_MOS_FX_BLOCKS, PD_MOS_FX_GLIDE, PD_MOS_FX_SEQ, PD_MOS_FX_MOSAIC, PD_MOS_FX_HAZE, PD_MOS_FX_TUNNEL,
+                                      PD_MOS_FX_STRUM, PD_MOS_FX_PATTERN, PD_MOS_FX_WARP };
     static uint32_t clk_t0, clk_last, clk_n, tap_s;
     int32_t v = (int32_t)d2 * 32767 / 127;
     if (status == 0xF8u) {

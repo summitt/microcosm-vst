@@ -192,8 +192,11 @@ int main(int argc, char **argv)
         write_wav(dir, name, y, N);
     }
     /* TUNNEL and STRUM: every preset sounds, stays in range and dies away; full-scale noise bursts do not clip */
-    for (int fx = PD_MOS_FX_TUNNEL; fx <= PD_MOS_FX_STRUM; fx++) {
-        const char *fxn = fx == PD_MOS_FX_TUNNEL ? "TUNNEL" : "STRUM";
+    for (int fx = PD_MOS_FX_INTERRUPT; fx < PD_MOS_EFFECTS; fx++) {
+        static const char *const FXN[PD_MOS_EFFECTS] = { "MOSAIC", "ARP", "INTERRUPT", "BLOCKS", "GLIDE", "SEQ", "HAZE", "TUNNEL", "STRUM", "PATTERN", "WARP" };
+        const char *fxn = FXN[fx];
+        if (fx == PD_MOS_FX_HAZE)
+            continue;
         for (int p = 0; p < 4; p++) {
             char name[32];
             int32_t peak = 0;
@@ -206,6 +209,8 @@ int main(int argc, char **argv)
             set(&n, PD_MOS_ACTIVITY, 24000);
             set(&n, PD_MOS_REPEATS, 8000);
             set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+            if (fx == PD_MOS_FX_BLOCKS)                    /* a note a beat: the blocks need steps between the notes */
+                set(&n, PD_MOS_TIME, choice(4, PD_MOS_TIMES));
             for (unsigned i = 0; i < N; i += S / 100) {
                 int32_t pk = run(&n, x + i, y + i, i + S / 100 <= N ? S / 100 : N - i, PD_BLOCK);
                 unsigned v = pd_mosaic_voices(n.state);
@@ -217,11 +222,11 @@ int main(int argc, char **argv)
             tail = rms(y, 15 * S, 16 * S);
             printf("  %s %s: at most %u voices, in %.1f dB, effect %.1f dB, peak %.1f dB, tail %.1f dB\n", fxn, NAMES[p], most,
                    db(in_rms), db(wet_rms), db(peak), db(tail));
-            CHECK(most >= 2 && most <= 9, "%s %s: %u voices", fxn, NAMES[p], most);
+            CHECK(fx >= PD_MOS_FX_PATTERN ? most <= 9 : most >= (fx == PD_MOS_FX_INTERRUPT ? 1u : 2u) && most <= 9, "%s %s: %u voices", fxn, NAMES[p], most);
             CHECK(peak < 32768, "%s %s: the effect clips (%d)", fxn, NAMES[p], peak);
             CHECK(db(wet_rms) > db(in_rms) - 18 && db(wet_rms) < db(in_rms) + 6, "%s %s: the effect's level (%.1f dB)", fxn, NAMES[p], db(wet_rms));
             CHECK(db(tail) < -50, "%s %s: it does not die away (%.1f dB)", fxn, NAMES[p], db(tail));
-            snprintf(name, sizeof name, "%s_%s", fx == PD_MOS_FX_TUNNEL ? "tunnel" : "strum", NAMES[p]);
+            snprintf(name, sizeof name, "%s_%s", fxn, NAMES[p]);
             write_wav(dir, name, y, N);
             n = make();
             set(&n, PD_MOS_EFFECT, choice(fx, PD_MOS_EFFECTS));
@@ -236,6 +241,65 @@ int main(int argc, char **argv)
             }
             CHECK(run(&n, y2, y, 8 * S, PD_BLOCK) <= 32768, "%s %s: noise bursts leave the range", fxn, NAMES[p]);
         }
+    }
+    /* PATTERN's taps: a burst comes back half a step times the row's numbers late (A: 1, 2 ..; B: 2, 3, 5 ..) */
+    for (int p = 0; p < 2; p++) {
+        double at1, at2, at4;
+        n = make();
+        set(&n, PD_MOS_EFFECT, choice(PD_MOS_FX_PATTERN, PD_MOS_EFFECTS));
+        set(&n, PD_MOS_PRESET, choice(p, 4));
+        set(&n, PD_MOS_TIME, choice(2, PD_MOS_TIMES));
+        set(&n, PD_MOS_ACTIVITY, PD_PARAM_MAX);
+        set(&n, PD_MOS_REPEATS, 0);
+        set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+        for (unsigned i = 0; i < 8 * S; i++)
+            y2[i] = i >= 3 * S && i < 3 * S + S / 50 ? (int16_t)(8000 * sin(i * 0.2)) : 0;
+        run(&n, y2, y, 8 * S, PD_BLOCK);
+        at1 = rms(y, 3 * S + S / 4, 3 * S + S / 4 + S / 25);
+        at2 = rms(y, 3 * S + S / 2, 3 * S + S / 2 + S / 25);
+        at4 = rms(y, 3 * S + S, 3 * S + S + S / 25);
+        printf("  PATTERN %s taps: %.1f dB at 1, %.1f dB at 2, %.1f dB at 4 half steps\n", NAMES[p], db(at1), db(at2), db(at4));
+        CHECK(p == 0 ? db(at1) > -40 : db(at1) < -70, "PATTERN %s: the tap at one half step (%.1f dB)", NAMES[p], db(at1));
+        CHECK(db(at2) > -40, "PATTERN %s: the tap at two half steps (%.1f dB)", NAMES[p], db(at2));
+        CHECK(p == 0 ? db(at4) > -40 : db(at4) < -50, "PATTERN %s: the tap at four half steps (%.1f dB)", NAMES[p], db(at4));
+    }
+    /* INTERRUPT: with no note to set one off, the playing passes at its own level (a tone too soft to be an onset) */
+    {
+        double in_rms, out_rms;
+        n = make();
+        set(&n, PD_MOS_EFFECT, choice(PD_MOS_FX_INTERRUPT, PD_MOS_EFFECTS));
+        set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+        for (unsigned i = 0; i < 4 * S; i++)
+            y2[i] = (int16_t)(120 * sin(i * 0.05));
+        run(&n, y2, y, 4 * S, PD_BLOCK);
+        in_rms = rms(y2, S, 4 * S);
+        out_rms = rms(y, S, 4 * S);
+        printf("  INTERRUPT, nothing to interrupt: in %.1f dB, out %.1f dB, %u onsets\n", db(in_rms), db(out_rms), pd_mosaic_onsets(n.state));
+        CHECK(fabs(db(out_rms) - db(in_rms)) < 1.5, "INTERRUPT: the playing does not pass (%.1f dB for %.1f dB)", db(out_rms), db(in_rms));
+    }
+    /* BLOCKS: more blocks of a note with Repeats (one note, 4X: the second after it) */
+    {
+        double few, many;
+        for (unsigned i = 0; i < 6 * S; i++)
+            y2[i] = i >= S && i < S + S / 8 ? (int16_t)(9000 * sin(i * 0.06) * (1.0 - (double)(i - S) / (S / 8))) : 0;
+        n = make();
+        set(&n, PD_MOS_EFFECT, choice(PD_MOS_FX_BLOCKS, PD_MOS_EFFECTS));
+        set(&n, PD_MOS_TIME, choice(4, PD_MOS_TIMES));
+        set(&n, PD_MOS_ACTIVITY, 0);
+        set(&n, PD_MOS_REPEATS, 0);
+        set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+        run(&n, y2, y, 6 * S, PD_BLOCK);
+        few = rms(y, S + S / 2, 3 * S);
+        n = make();
+        set(&n, PD_MOS_EFFECT, choice(PD_MOS_FX_BLOCKS, PD_MOS_EFFECTS));
+        set(&n, PD_MOS_TIME, choice(4, PD_MOS_TIMES));
+        set(&n, PD_MOS_ACTIVITY, 0);
+        set(&n, PD_MOS_REPEATS, PD_PARAM_MAX);
+        set(&n, PD_MOS_MIX, PD_PARAM_MAX);
+        run(&n, y2, y, 6 * S, PD_BLOCK);
+        many = rms(y, S + S / 2, 3 * S);
+        printf("  BLOCKS, one note: %.1f dB after it at Repeats 0, %.1f dB at Repeats full\n", db(few), db(many));
+        CHECK(db(many) > db(few) + 6 && db(many) > -45, "BLOCKS: Repeats does not add blocks (%.1f dB, %.1f dB)", db(few), db(many));
     }
     /* ARP C with full-scale noise: the resonant filter stays in range */
     {
