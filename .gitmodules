@@ -1,0 +1,3 @@
+[submodule "pocketamp/firmware/bsp"]
+	path = pocketamp/firmware/bsp
+	url = https://github.com/hugelton/pendel-bsp.git

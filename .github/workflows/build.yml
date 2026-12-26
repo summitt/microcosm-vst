@@ -1,4 +1,4 @@
-name: Build VST3
+name: Build
 
 on:
   push:
@@ -80,10 +80,81 @@ jobs:
           path: ${{ matrix.artifact }}.zip
           if-no-files-found: error
 
+  firmware:
+    name: Pocket AMP firmware
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: pocketamp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # libfribidi: Pillow's text shaping, which the font tool uses, loads it at run time.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfribidi0
+          python3 -m pip install pillow fonttools
+
+      - name: Host tests (DSP, MOSAIC, ARP)
+        run: make
+
+      - name: Screen session checks
+        run: make mc
+
+      # The JieLi compiler and SDK are fetched from JieLi, never stored in this repository.
+      - uses: actions/cache@v4
+        id: jieli
+        with:
+          path: ~/.jieli
+          key: jieli-toolchain-20260730.1-sdk-d179b448
+
+      - name: Fetch JieLi toolchain and SDK
+        if: steps.jieli.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.jieli/toolchain
+          curl -fsSL --retry 3 -o /tmp/toolchain.tar.xz \
+            https://jl-update.oss-cn-shenzhen.aliyuncs.com/jieli-linux-toolchains-20260730.1.tar.xz
+          tar -xf /tmp/toolchain.tar.xz -C ~/.jieli/toolchain --strip-components=1
+          sh firmware/bsp/tools/get_sdk.sh ~/.jieli/ac79-sdk ||
+            SDK_URL=https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK.git sh firmware/bsp/tools/get_sdk.sh ~/.jieli/ac79-sdk
+
+      - name: Build firmware
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) VER="${GITHUB_REF_NAME#v}" ;; *) VER=dev ;; esac
+          PENDEL_APP=src/app/microcosm.c \
+          PENDEL_CFLAGS="-DPD_LOOPER_SECONDS=6 -DPENDEL_VERSION=\"MC-$VER\"" \
+          JIELI_TOOLCHAIN="$HOME/.jieli/toolchain" AC79_SDK="$HOME/.jieli/ac79-sdk" \
+            sh firmware/pa/build.sh
+          mkdir -p dist
+          cp build/pa/pendel.fwsc "dist/Microcosm-pocketamp-$VER.fwsc"
+
+      - name: Build browser simulator
+        run: |
+          docker run --rm -v "$PWD":/src -w /src emscripten/emsdk:3.1.64 make mc-sim
+          mkdir -p simulator
+          cp sim/microcosm.html simulator/index.html
+          cp sim/worklet.js sim/microcosm.wasm simulator/
+          zip -r dist/Microcosm-pocketamp-simulator.zip simulator
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Microcosm-pocketamp-firmware
+          path: pocketamp/dist/*.fwsc
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Microcosm-pocketamp-simulator
+          path: pocketamp/dist/Microcosm-pocketamp-simulator.zip
+          if-no-files-found: error
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, firmware]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -95,4 +166,4 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/*.zip --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist/* --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes
