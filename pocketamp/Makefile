@@ -11,7 +11,7 @@
 FS ?= 44118
 CC ?= cc
 BUILD := build
-CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Werror \
+CFLAGS := -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Werror \
           -fsanitize=address,undefined -fno-sanitize-recover=undefined \
           -Isrc/dsp -I$(BUILD)
 DSP := src/dsp/pd_core.c src/dsp/pd_osc.c src/dsp/pd_modules.c src/dsp/pd_effects.c src/dsp/pd_rack.c src/dsp/pd_looper.c \
@@ -39,7 +39,7 @@ $(BUILD)/test_dsp: $(DSP) tests/test_dsp.c host/wav.c $(wildcard src/dsp/*.h) ho
 
 GEN := $(BUILD)/gen
 UI_HDR := $(GEN)/ui_fonts.h $(GEN)/ui_palettes.h $(GEN)/ui_keycaps.h $(GEN)/ui_icons.h
-UI_CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
+UI_CFLAGS := -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
              -fno-sanitize-recover=undefined -DUI_POOL= -DAPP_POOL= -Isrc/ui -Isrc/app -Isrc/dsp -I$(BUILD) -I$(GEN)
 
 $(GEN)/ui_fonts.h: tools/gen_aa_font.py tools/aa_raster.py assets/fonts/InterTight[wght].ttf
@@ -78,7 +78,7 @@ MC_SECONDS ?= 6
 MC_APP := src/app/microcosm.c src/ui/ui.c src/dsp/pd_core.c src/dsp/pd_looper.c src/dsp/pd_mosaic.c
 MC_DEFS := -DPD_LOOPER_SECONDS=$(MC_SECONDS) -DUI_POOL= -DAPP_POOL= -Isrc/ui -Isrc/app -Isrc/dsp -I$(BUILD) -I$(GEN)
 $(BUILD)/mc_render: $(MC_APP) src/ui/gfx.c src/ui/ui.h src/app/app.h $(wildcard src/dsp/*.h) tests/mc_render.c $(UI_HDR) $(BUILD)/pd_tables.h
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined \
 	      -fno-sanitize-recover=undefined $(MC_DEFS) -o $@ $(MC_APP) tests/mc_render.c
 
 mc: $(BUILD)/mc_render
